@@ -2412,7 +2412,10 @@ fn sequence(repo: &Sequence, db: &Sequence) -> Resolution {
     let name = qualified(&repo.schema, &repo.name);
     let mut alters = Vec::new();
     let mut clauses: Vec<String> = Vec::new();
-    if repo.data_type != db.data_type {
+    // a type change resets a minimum or maximum that is a limit of the
+    // old type, so the project minimum and maximum are set again
+    let retyped = repo.data_type != db.data_type;
+    if retyped {
         let clause =
             format!("AS {}", repo.data_type.as_deref().unwrap_or("bigint"));
         if sequence_width(repo.data_type.as_deref())
@@ -2430,13 +2433,13 @@ fn sequence(repo: &Sequence, db: &Sequence) -> Resolution {
     {
         clauses.push(format!("INCREMENT BY {increment}"));
     }
-    if repo.min_value != db.min_value {
+    if repo.min_value != db.min_value || retyped && repo.min_value.is_some() {
         clauses.push(match repo.min_value {
             Some(min) => format!("MINVALUE {min}"),
             None => "NO MINVALUE".into(),
         });
     }
-    if repo.max_value != db.max_value {
+    if repo.max_value != db.max_value || retyped && repo.max_value.is_some() {
         clauses.push(match repo.max_value {
             Some(max) => format!("MAXVALUE {max}"),
             None => "NO MAXVALUE".into(),
@@ -5084,6 +5087,29 @@ mod tests {
         );
         assert!(alters[0].destructive);
         assert!(!alters[1].destructive);
+    }
+
+    /// A type change resets a minimum or maximum that is a limit of the
+    /// old type: the project minimum and maximum are set again, also
+    /// when they are the same as the database ones
+    #[test]
+    fn sequence_type_change_sets_min_and_max_again() {
+        let db = parse_sequence(serde_json::json!({
+            "name": "s", "schema": "test", "owner": "postgres",
+            "data_type": "smallint", "increment_by": 1,
+            "min_value": -32768, "max_value": 32767,
+        }));
+        let mut repo = db.clone();
+        repo.data_type = Some("integer".into());
+        repo.max_value = None;
+        let alters = statements(sequence(&repo, &db));
+        assert_eq!(
+            sql(&alters),
+            vec![
+                "ALTER SEQUENCE test.s AS integer MINVALUE -32768 \
+                 NO MAXVALUE;\n"
+            ]
+        );
     }
 
     #[test]
