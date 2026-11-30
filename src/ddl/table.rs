@@ -287,6 +287,14 @@ fn column_with_named_check(
             }
             key
         };
+        // USING INDEX TABLESPACE of the key: the same first-value-wins
+        // rule as the table-level constraint
+        if table.index_tablespace.is_none() {
+            table.index_tablespace = elem
+                .find("OptConsTableSpace")
+                .and_then(|n| n.find("name"))
+                .map(|n| unquote(n.text(src)));
+        }
         if elem.child_of_kind("kw_primary").is_some() {
             let key = TableConstraint::PrimaryKey(key(name.clone()));
             apply_constraint(table, name, key);
@@ -2563,6 +2571,19 @@ mod tests {
             "CREATE TABLE test.t (\n\
              id int,\n\
              CONSTRAINT t_pkey PRIMARY KEY (id) USING INDEX TABLESPACE fast\n\
+             );",
+        );
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected CreateTable")
+        };
+        assert_eq!(table.index_tablespace, Some("fast".into()));
+    }
+
+    #[test]
+    fn parses_column_primary_key_index_tablespace() {
+        let statement = parse_one(
+            "CREATE TABLE test.t (\n\
+             id int PRIMARY KEY USING INDEX TABLESPACE fast\n\
              );",
         );
         let Statement::CreateTable(table) = statement else {
