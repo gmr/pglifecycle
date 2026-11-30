@@ -3759,6 +3759,15 @@ mod tests {
     }
 
     #[test]
+    fn result_type_matches_a_type_inferred_from_out_parameters() {
+        // pull infers RETURNS from the OUT parameters as written, and
+        // pg_dump writes the PostgreSQL spelling
+        assert_eq!(result_type("INTEGER"), result_type("integer"));
+        assert_eq!(result_type("int4"), result_type("INTEGER"));
+        assert_eq!(result_type("record"), result_type("record"));
+    }
+
+    #[test]
     fn return_type_keeps_setof_in_the_postgresql_form() {
         // PostgreSQL 18 writes each of these as `SETOF` and the type
         // with no typmod

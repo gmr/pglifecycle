@@ -58,6 +58,21 @@ pub(crate) fn create_function(
         .iter()
         .map(|arg| parameter(arg, src))
         .collect();
+    // a function with OUT parameters may omit RETURNS: PostgreSQL then
+    // returns the type of the one OUT parameter, or record for more
+    if function.returns.is_none()
+        && node.child_of_kind("kw_function").is_some()
+    {
+        let outs: Vec<&FunctionParameter> = parameters
+            .iter()
+            .filter(|p| matches!(p.mode.as_str(), "OUT" | "INOUT"))
+            .collect();
+        function.returns = match outs.as_slice() {
+            [] => None,
+            [one] => Some(one.data_type.clone()),
+            _ => Some(String::from("record")),
+        };
+    }
     if !parameters.is_empty() {
         function.parameters = Some(parameters);
     }
@@ -203,7 +218,9 @@ pub(crate) fn setting(node: &Node, src: &str) -> Option<(String, Value)> {
 fn parameter(node: &Node, src: &str) -> FunctionParameter {
     let mode = node
         .find("arg_class")
-        .map(|n| n.text(src).to_uppercase())
+        // `IN OUT` is a synonym of `INOUT`
+        .map(|n| n.text(src).split_whitespace().collect::<String>())
+        .map(|mode| mode.to_uppercase())
         .unwrap_or_else(|| String::from("IN"));
     FunctionParameter {
         mode,
@@ -435,6 +452,67 @@ mod tests {
         assert_eq!(
             function.sql_body.as_deref(),
             Some("BEGIN ATOMIC SELECT 42; END")
+        );
+    }
+
+    /// The return type of a function written with no RETURNS clause
+    fn returns(sql: &str) -> Option<String> {
+        let Statement::CreateFunction(function) = parse_one(sql) else {
+            panic!("expected CreateFunction")
+        };
+        function.returns
+    }
+
+    #[test]
+    fn returns_record_from_two_out_parameters() {
+        assert_eq!(
+            returns(
+                "CREATE FUNCTION test.f(IN a text, OUT list_id INTEGER, \
+                 OUT list UUID) LANGUAGE sql AS $$ SELECT 1, NULL $$;"
+            )
+            .as_deref(),
+            Some("record")
+        );
+    }
+
+    #[test]
+    fn returns_the_type_of_one_out_parameter() {
+        assert_eq!(
+            returns(
+                "CREATE FUNCTION test.f(a text, OUT n INTEGER) \
+                 LANGUAGE sql AS $$ SELECT 1 $$;"
+            )
+            .as_deref(),
+            Some("INTEGER")
+        );
+    }
+
+    #[test]
+    fn returns_counts_inout_parameters() {
+        let sql = |mode: &str| {
+            format!(
+                "CREATE FUNCTION test.f({mode} a integer, OUT b text) \
+                 LANGUAGE sql AS $$ SELECT 1, 'x' $$;"
+            )
+        };
+        assert_eq!(returns(&sql("INOUT")).as_deref(), Some("record"));
+        assert_eq!(returns(&sql("IN OUT")).as_deref(), Some("record"));
+        let Statement::CreateFunction(function) = parse_one(&sql("IN OUT"))
+        else {
+            panic!("expected CreateFunction")
+        };
+        assert_eq!(function.parameters.unwrap()[0].mode, "INOUT");
+    }
+
+    #[test]
+    fn returns_keeps_an_explicit_returns_clause() {
+        assert_eq!(
+            returns(
+                "CREATE FUNCTION test.f(OUT a integer, OUT b text) \
+                 RETURNS SETOF record LANGUAGE sql AS $$ SELECT 1, 'x' $$;"
+            )
+            .as_deref(),
+            Some("SETOF record")
         );
     }
 }
