@@ -180,6 +180,10 @@ pub(super) fn deparse(
     let results = match run_each(&items, conn) {
         Ok(results) => results,
         Err(error) => {
+            log::warn!(
+                "Cannot deparse column defaults and partition bounds on \
+                 the server; deploy compares them as text"
+            );
             log::debug!("psql failed: {error}");
             return;
         }
@@ -188,7 +192,11 @@ pub(super) fn deparse(
         let deparsed = match result {
             Ok(deparsed) => deparsed,
             Err((reason, detail)) => {
-                log::debug!("Cannot deparse a value ({reason}): {detail}");
+                log::warn!(
+                    "Cannot deparse a column default or partition bound on \
+                     the server ({reason}); deploy compares it as text"
+                );
+                log::debug!("psql output: {detail}");
                 continue;
             }
         };
