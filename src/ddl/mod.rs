@@ -258,6 +258,9 @@ pub enum Statement {
         connection_limit: Option<i64>,
         is_template: Option<bool>,
     },
+    /// ALTER ... OWNER TO `role`, of any object kind; pull takes it
+    /// as the owner of the object its entry creates
+    Owner(String),
     /// Parsed successfully but not (yet) a supported statement type
     Unsupported(String),
 }
@@ -488,8 +491,15 @@ fn dispatch(node: &Node, src: &str) -> Result<Vec<Statement>, String> {
         "AlterRoleSetStmt" => Ok(vec![acl::role_setting(node, src)?]),
         "AlterDatabaseSetStmt" => Ok(vec![acl::database_setting(node, src)?]),
         "AlterDatabaseStmt" => Ok(vec![acl::database_properties(node, src)]),
+        "AlterOwnerStmt" => Ok(owner(node, src).into_iter().collect()),
         other => Ok(vec![Statement::Unsupported(other.to_string())]),
     }
+}
+
+/// The role of an `OWNER TO` clause, as a [`Statement::Owner`]
+pub(crate) fn owner(node: &Node, src: &str) -> Option<Statement> {
+    node.child_of_kind("RoleSpec")
+        .map(|role| Statement::Owner(unquote(role.text(src))))
 }
 
 /// Extract a possibly-qualified name from an `any_name` / `func_name`

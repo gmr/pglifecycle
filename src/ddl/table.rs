@@ -470,8 +470,8 @@ fn direction(node: &Node) -> Option<String> {
         .map(|n| if n.has("kw_desc") { "DESC" } else { "ASC" }.to_string())
 }
 
-/// ALTER TABLE ... ADD CONSTRAINT, one statement per command
-/// (other forms → Unsupported)
+/// ALTER TABLE ... ADD CONSTRAINT, OWNER TO and the other modeled
+/// commands, one statement per command (other forms → Unsupported)
 pub(crate) fn alter_table(
     node: &Node,
     src: &str,
@@ -479,9 +479,11 @@ pub(crate) fn alter_table(
     if node.child_of_kind("kw_index").is_some() {
         return Ok(vec![alter_index(node, src)?]);
     }
+    // ALTER MATERIALIZED VIEW names the relation with no relation_expr
     let table = node
         .find("relation_expr")
         .and_then(|n| n.find("qualified_name"))
+        .or_else(|| node.child_of_kind("qualified_name"))
         .ok_or_else(|| String::from("ALTER TABLE without a relation"))?;
     let table = qualified_name(&table, src)?;
     let mut statements = Vec::new();
@@ -490,7 +492,11 @@ pub(crate) fn alter_table(
         // be recognised before the ADD CONSTRAINT arm, which skips any
         // ADD without a TableConstraint. That skip is how every identity
         // column used to vanish from a pulled project.
-        if cmd.has("kw_add")
+        if cmd.child_of_kind("kw_owner").is_some()
+            && let Some(owner) = crate::ddl::owner(&cmd, src)
+        {
+            statements.push(owner);
+        } else if cmd.has("kw_add")
             && cmd.has("kw_generated")
             && cmd.has("kw_identity")
         {
