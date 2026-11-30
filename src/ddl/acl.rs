@@ -139,21 +139,43 @@ pub(crate) fn grant_role(
         .iter()
         .map(|n| unquote(n.text(src)))
         .collect();
-    let members = node
-        .find("role_list")
-        .map(|n| {
-            n.find_all("RoleSpec")
-                .iter()
-                .map(|r| unquote(r.text(src)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let members = members(node, src);
     Ok(Statement::RoleMembership {
         revoke,
         roles,
         members,
         options,
     })
+}
+
+/// Parse `ALTER GROUP group ADD USER members` (or `DROP USER`) as the
+/// role membership statement of `GRANT group TO members` (or `REVOKE
+/// group FROM members`)
+pub(crate) fn alter_group(node: &Node, src: &str) -> Statement {
+    Statement::RoleMembership {
+        revoke: node
+            .child_of_kind("add_drop")
+            .is_some_and(|n| n.child_of_kind("kw_drop").is_some()),
+        roles: node
+            .child_of_kind("RoleSpec")
+            .map(|n| unquote(n.text(src)))
+            .into_iter()
+            .collect(),
+        members: members(node, src),
+        options: MembershipGrant::default(),
+    }
+}
+
+/// The member roles in the `role_list` of a membership statement
+fn members(node: &Node, src: &str) -> Vec<String> {
+    node.find("role_list")
+        .map(|n| {
+            n.find_all("RoleSpec")
+                .iter()
+                .map(|r| unquote(r.text(src)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parse a `GRANT role TO member WITH ...` option list. The grammar
@@ -656,6 +678,40 @@ mod tests {
         };
         assert!(revoke);
         assert_eq!(members, vec!["bob"]);
+    }
+
+    /// ALTER GROUP ... ADD USER / DROP USER is the old spelling of
+    /// GRANT group TO user / REVOKE group FROM user
+    #[test]
+    fn parses_alter_group_as_role_membership() {
+        for (sql, revoke) in [
+            ("ALTER GROUP staff ADD USER alice, bob;", false),
+            ("ALTER GROUP staff DROP USER alice, bob;", true),
+        ] {
+            let Statement::RoleMembership {
+                revoke: parsed,
+                roles,
+                members,
+                options,
+            } = parse_one(sql)
+            else {
+                panic!("expected RoleMembership for {sql}")
+            };
+            assert_eq!(parsed, revoke, "{sql}");
+            assert_eq!(roles, vec!["staff"], "{sql}");
+            assert_eq!(members, vec!["alice", "bob"], "{sql}");
+            assert_eq!(options, MembershipGrant::default(), "{sql}");
+        }
+    }
+
+    /// ALTER GROUP ... RENAME TO gives the same statement as ALTER
+    /// ROLE ... RENAME TO
+    #[test]
+    fn alter_group_rename_is_alter_role_rename() {
+        assert_eq!(
+            format!("{:?}", parse_one("ALTER GROUP staff RENAME TO crew;")),
+            format!("{:?}", parse_one("ALTER ROLE staff RENAME TO crew;")),
+        );
     }
 
     #[test]
