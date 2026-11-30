@@ -2629,4 +2629,25 @@ mod tests {
             assert_eq!(parsed, index, "{sql}");
         }
     }
+
+    #[test]
+    fn parses_cluster_on_with_other_commands() {
+        let mut parser = Parser::new().unwrap();
+        let statements = parser
+            .parse(
+                "ALTER TABLE s.t ADD CONSTRAINT t_pkey PRIMARY KEY (id), \
+                 CLUSTER ON t_pkey;",
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                &statements[..],
+                [
+                    Statement::AddConstraint { name: Some(name), .. },
+                    Statement::ClusterOn { index: Some(index), .. },
+                ] if name == "t_pkey" && index == "t_pkey"
+            ),
+            "{statements:?}"
+        );
+    }
 }

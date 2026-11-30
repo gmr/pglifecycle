@@ -5550,6 +5550,13 @@ mod tests {
                 "t_pkey",
             ),
             (
+                OT::Constraint,
+                "t t_pkey",
+                "ALTER TABLE test.t ADD CONSTRAINT t_pkey \
+                 PRIMARY KEY (id), CLUSTER ON t_pkey;",
+                "t_pkey",
+            ),
+            (
                 OT::Index,
                 "t_ts",
                 "CREATE INDEX t_ts ON test.t USING btree (ts);\n\n\
