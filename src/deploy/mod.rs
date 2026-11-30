@@ -16,7 +16,7 @@ mod diff;
 mod privileges;
 pub(crate) mod routine_body;
 mod serial;
-mod view_query;
+pub(crate) mod view_query;
 
 pub(crate) use serial::integer_type as serial_integer_type;
 
@@ -70,6 +70,7 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         &ddl,
         None,
         libpgfmt::style::Style::PgDump,
+        args.resolve_create_as,
     )?;
     // a --dump file has no server to deparse a view query
     if args.dump.is_none() {

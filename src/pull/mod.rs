@@ -6,6 +6,7 @@
 //! module into models and child entries (indexes, constraints,
 //! triggers, comments, ACLs, OWNED BY) are merged into their owners.
 
+mod create_as;
 mod update;
 mod writer;
 
@@ -151,6 +152,7 @@ pub fn pull(args: &cli::Pull) -> Result<(), String> {
         &ddl,
         roles,
         args.style,
+        args.resolve_create_as,
     )?;
     let task = progress::spinner("Rendering project");
     let files = writer::render(&assembly, args)?;
@@ -270,13 +272,16 @@ fn source_label(args: &cli::Pull) -> String {
 ///
 /// `roles` controls cluster role/user extraction via pg_dumpall:
 /// `None` skips it; `Some(include_passwords)` extracts roles, including
-/// password hashes only when `true`.
+/// password hashes only when `true`. With `resolve_create_as`, the
+/// server of `conn` describes each CREATE TABLE AS of a dump file (see
+/// [`create_as`]).
 pub fn snapshot(
     dump_path: Option<&Path>,
     conn: &cli::Connection,
     ddl: &pgdump::DumpDdl,
     roles: Option<bool>,
     style: libpgfmt::style::Style,
+    resolve_create_as: bool,
 ) -> Result<(Assembly, libpgdump::Dump), String> {
     let mut temp_dump: Option<tempfile::NamedTempFile> = None;
     let source = match dump_path {
@@ -301,12 +306,15 @@ pub fn snapshot(
     };
     log::info!("Loading dump from {}", dump_path.display());
     let task = progress::spinner("Loading dump");
-    let dump = libpgdump::load(&dump_path)
+    let mut dump = libpgdump::load(&dump_path)
         .map_err(|e| load_error(&dump_path, &e, &source))
         .and_then(|dump| check_session(&dump, &source).map(|()| dump))
         .map_err(|e| source.load_failure(&e))?;
     task.finish();
     drop(temp_dump);
+    if let Source::File(_) = source {
+        create_as::resolve(&mut dump, conn, resolve_create_as);
+    }
     let mut assembly = Assembly::default();
     assembly.ingest(&dump)?;
     if let Some(include_passwords) = roles {
@@ -1234,7 +1242,12 @@ impl Assembly {
             }
             Statement::CreateTable(mut table) => {
                 table.owner = owner;
-                table.access_method = table_access_method(entry);
+                // a USING clause in the DDL overrides the default
+                // access method that pg_restore sets from the entry
+                table.access_method = match table.access_method.take() {
+                    Some(method) => Some(method).filter(|m| m != "heap"),
+                    None => table_access_method(entry),
+                };
                 self.table_index.insert(
                     (table.schema.clone(), table.name.clone()),
                     self.tables.len(),

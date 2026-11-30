@@ -163,6 +163,7 @@ that names the view and compares the formatted text. With `--dump`, deploy compa
 | Option | Description |
 | --- | --- |
 | `-D, --dump FILE` | Compare against a `pg_dump -Fc` file instead of connecting |
+| `--resolve-create-as` | With `--dump`, resolve the columns of each `CREATE TABLE AS` entry on the server, as `pull` does |
 | `-o, --output FILE` | Write the DDL script to FILE instead of stdout |
 | `--apply` | Execute the script in one transaction via psql (conflicts with `--dump`) |
 | `--allow-drop` | Include destructive statements in the script |
@@ -852,6 +853,7 @@ pglifecycle pull [OPTIONS] DEST
 | `--include-password-hashes` | Include role password hashes in users (omitted by default via `pg_dumpall --no-role-passwords`), and the passwords of user mappings and subscription connections |
 | `--include-mode-headers` | Prefix each generated file with editor mode headers (see below) |
 | `-i, --ignore FILE` | File listing project paths to skip writing |
+| `--resolve-create-as` | With `--dump`, resolve the columns of each `CREATE TABLE AS` entry on the server (see below) |
 | `--force` | Write to `DEST` even if it already exists |
 | `--update` | Merge into an existing project, rewriting only changed files |
 | `--prune` | With `--update`, delete files whose objects left the database |
@@ -896,6 +898,33 @@ warning for the cases where an incomplete project is what you want.
 `deploy` reports the same condition from the other side: objects in the
 database it cannot model are named in a warning and left untouched,
 since they cannot be represented in the plan.
+
+A `--dump` file that a person or another tool made can have a
+`CREATE TABLE ... AS <query>` entry; `pg_dump` writes each table as a
+plain `CREATE TABLE`. The column types of the table come from the
+query, so only a server can tell them. With `--resolve-create-as`,
+`pull` connects to the server of the connection options (or of the
+libpq environment) and, in a transaction that it rolls back, makes a
+temporary view of the query and reads its columns. It then models the
+entry as a plain table with these columns, and its comments and indexes
+attach to it as usual. The project has the structure of the table only:
+the rows of the query are not data of the project.
+
+The dump is not trusted, thus the query does not run. The server, not
+`pull`, checks that the query is one `SELECT`: a cursor for it must
+open (a cursor refuses a second statement or a statement that is not a
+query), and `pull` does not fetch from it. To open the cursor, the
+server plans the query, and the planner can call an `IMMUTABLE`
+function that has constant arguments. A view only analyzes the query.
+A statement timeout of 30 seconds applies. Use a server and a role that
+you trust with the text of the dump all the same.
+
+Without `--resolve-create-as`, `pull` does not connect, and the entry
+goes to `remaining.yaml` with a warning. It also goes there when the
+server cannot describe the query (for example, the query uses a table
+that is only in the dump). Then give `--resolve-create-as` and the
+options of a server, or change the entry to a `CREATE TABLE`.
+`deploy --dump --resolve-create-as` reads the dump in the same way.
 
 `--save-remaining` is accepted and ignored; `remaining.yaml` is now
 always written when there is anything to put in it. It holds the only

@@ -193,7 +193,7 @@ fn one_statement(create: &str) -> bool {
 /// are in one transaction that the script rolls back. Each query has
 /// its savepoint, thus an error stops only that query. The session
 /// settings are those of the deploy script (see `render_script`)
-fn script(pending: &[Pending], role: Option<&str>) -> String {
+fn script(items: &[(String, String)], role: Option<&str>) -> String {
     let mut script = String::from("SET client_encoding = 'UTF8';\nBEGIN;\n");
     if let Some(role) = role {
         script.push_str(&format!("SET LOCAL ROLE {};\n", quote_ident(role)));
@@ -202,16 +202,15 @@ fn script(pending: &[Pending], role: Option<&str>) -> String {
         "SET LOCAL search_path = '';\n\
          SET LOCAL standard_conforming_strings = on;\n",
     );
-    for (n, pending) in pending.iter().enumerate() {
+    for (n, (statement, result)) in items.iter().enumerate() {
         script.push_str(&format!(
             "\\warn {MARKER}{n}\n\
              SAVEPOINT pglifecycle_deparse;\n\
              {}\n\
              SELECT pg_catalog.json_build_object('view', {n}, 'query', \
-             pg_catalog.pg_get_viewdef(\
-             'pg_temp.pglifecycle_deparse_{n}'::pg_catalog.regclass));\n\
+             {result});\n\
              ROLLBACK TO SAVEPOINT pglifecycle_deparse;\n",
-            execute(&pending.create)
+            statement
         ));
     }
     script.push_str("ROLLBACK;\n");
@@ -233,7 +232,7 @@ fn execute(create: &str) -> String {
 
 /// The first of `$name$`, `$name1$`, `$name2$`, ... that does not occur
 /// in `text`
-fn dollar_tag(text: &str, name: &str) -> String {
+pub(crate) fn dollar_tag(text: &str, name: &str) -> String {
     (0..)
         .map(|n| match n {
             0 => format!("${name}$"),
@@ -245,11 +244,36 @@ fn dollar_tag(text: &str, name: &str) -> String {
 
 /// The deparsed query, or the reason and the psql output of the
 /// failure
-type Deparsed = Result<String, (String, String)>;
+pub(crate) type Deparsed = Result<String, (String, String)>;
 
 /// Deparse the pending queries with one psql session
 fn run(
     pending: &[Pending],
+    conn: &cli::Connection,
+) -> Result<Vec<Deparsed>, String> {
+    let items: Vec<(String, String)> = pending
+        .iter()
+        .enumerate()
+        .map(|(n, pending)| {
+            (
+                execute(&pending.create),
+                format!(
+                    "pg_catalog.pg_get_viewdef(\
+                     'pg_temp.pglifecycle_deparse_{n}'::pg_catalog.regclass)"
+                ),
+            )
+        })
+        .collect();
+    run_each(&items, conn)
+}
+
+/// Run each `(statement, result)` pair with one psql session, in a
+/// transaction that is rolled back: `statement`, which psql must read
+/// as is (see [`execute`]), then the SQL expression `result`, which
+/// gives text. The result of each pair is the text of `result`,
+/// or the reason and the psql output of the failure
+pub(crate) fn run_each(
+    items: &[(String, String)],
     conn: &cli::Connection,
 ) -> Result<Vec<Deparsed>, String> {
     let mut file = tempfile::Builder::new()
@@ -257,10 +281,10 @@ fn run(
         .suffix(".sql")
         .tempfile()
         .map_err(|e| format!("failed to make a temporary file: {e}"))?;
-    file.write_all(script(pending, conn.role.as_deref()).as_bytes())
+    file.write_all(script(items, conn.role.as_deref()).as_bytes())
         .map_err(|e| format!("failed to write a temporary file: {e}"))?;
     let (stdout, stderr) = pgdump::run_script(conn, file.path())?;
-    Ok(parse(pending.len(), &stdout, &stderr))
+    Ok(parse(items.len(), &stdout, &stderr))
 }
 
 /// The result of each of `count` queries. Each stdout line with a
@@ -328,7 +352,7 @@ fn reason(detail: &str) -> String {
         })
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or_default().trim().to_string()
 }
 
@@ -365,13 +389,14 @@ mod tests {
 
     #[test]
     fn rolls_back_each_query_and_the_session() {
-        let pending = [Pending {
-            index: 0,
-            label: "VIEW s.v".into(),
-            create: create_temp_view(0, false, None, "SELECT 1"),
-            stored: String::new(),
-        }];
-        let script = script(&pending, Some("App Role"));
+        let items = [(
+            execute(&create_temp_view(0, false, None, "SELECT 1")),
+            String::from(
+                "pg_catalog.pg_get_viewdef(\
+                 'pg_temp.pglifecycle_deparse_0'::pg_catalog.regclass)",
+            ),
+        )];
+        let script = script(&items, Some("App Role"));
         assert!(script.starts_with(
             "SET client_encoding = 'UTF8';\nBEGIN;\n\
              SET LOCAL ROLE \"App Role\";\n\
