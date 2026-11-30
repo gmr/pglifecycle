@@ -433,10 +433,14 @@
 //!      a newline and its data with the `\.` end-of-data marker, as
 //!      pg_dump writes them. The Python wrote the characters raw,
 //!      which split the value, and no marker, so a restore to a
-//!      script ran the next statement as data. A sequence gets a SEQUENCE SET
-//!      entry only when the column it is owned by has a value: the
-//!      Python restarted it at 1 for an empty file. The data is added
-//!      by `build`, not `assemble`, so `deploy` does not see it.
+//!      script ran the next statement as data. The COPY statement
+//!      quotes each column name. A sequence gets a SEQUENCE SET entry
+//!      only when the column it is owned by has a value: the Python
+//!      restarted it at 1 for an empty file. An identity column also
+//!      restarts its sequence, which the Python did not, so a later
+//!      insert does not repeat a loaded value. The restart is not
+//!      less than the minimum of the sequence. The data is added by
+//!      `build`, not `assemble`, so `deploy` does not see it.
 
 pub(crate) mod acls;
 mod calls;
