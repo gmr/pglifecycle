@@ -228,6 +228,9 @@ policies:
   `direction` and `null_placement`) and the `operator` two rows are
   compared with. `replica_identity` is `FULL`, `NOTHING`, or
   `{index: name}`; absent is `DEFAULT`, the primary key.
+  `cluster_on` names the index, or primary key or unique constraint,
+  that `CLUSTER` uses when it is given no index (`ALTER TABLE ...
+  CLUSTER ON`); absent means no index is marked.
 
 ```yaml
 exclude_constraints:
@@ -240,6 +243,7 @@ exclude_constraints:
         operator: '&&'
     where: (status <> 'cancelled'::text)
 replica_identity: FULL
+cluster_on: room_bookings_pkey
 ```
 
 - Columns may carry `storage`, `compression`, `statistics` (the

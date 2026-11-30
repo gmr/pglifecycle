@@ -141,6 +141,7 @@ pub(crate) fn create_foreign_table(
         rules: None,
         row_level_security: None,
         replica_identity: None,
+        cluster_on: None,
         policies: None,
         partition: None,
         partitions: None,

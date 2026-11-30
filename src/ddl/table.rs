@@ -111,6 +111,7 @@ pub(crate) fn create_table(
         rules: None,
         row_level_security: None,
         replica_identity: None,
+        cluster_on: None,
         policies: None,
         partition: table_partition_behavior(node, src),
         partitions: None,
@@ -526,6 +527,12 @@ pub(crate) fn alter_table(
             statements.push(Statement::ReplicaIdentity {
                 table: table.clone(),
                 identity,
+            });
+        } else if cmd.child_of_kind("kw_cluster").is_some() {
+            // CLUSTER ON names the index; SET WITHOUT CLUSTER has none
+            statements.push(Statement::ClusterOn {
+                table: table.clone(),
+                index: cmd.child_of_kind("name").map(|n| unquote(n.text(src))),
             });
         } else if cmd.child_of_kind("kw_rule").is_some() {
             let enabled = if cmd.child_of_kind("kw_disable").is_some() {
@@ -2521,6 +2528,27 @@ mod tests {
                 panic!("expected ReplicaIdentity for {sql}")
             };
             assert_eq!(parsed, identity, "{sql}");
+        }
+    }
+
+    #[test]
+    fn parses_cluster_on() {
+        for (sql, index) in [
+            (
+                "ALTER TABLE ONLY s.t CLUSTER ON \"T_pkey\";",
+                Some(String::from("T_pkey")),
+            ),
+            (
+                "ALTER TABLE s.t CLUSTER ON t_idx;",
+                Some(String::from("t_idx")),
+            ),
+            ("ALTER TABLE s.t SET WITHOUT CLUSTER;", None),
+        ] {
+            let Statement::ClusterOn { index: parsed, .. } = parse_one(sql)
+            else {
+                panic!("expected ClusterOn for {sql}")
+            };
+            assert_eq!(parsed, index, "{sql}");
         }
     }
 }

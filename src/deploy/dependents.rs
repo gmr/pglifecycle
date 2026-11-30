@@ -434,7 +434,9 @@ pub(crate) fn rebuild(
     let mut lost: Vec<(i32, i32)> = covered
         .iter()
         .map(|(&id, &owner)| (id, owner))
-        .filter(|(id, _)| more_statements(by_id[id]))
+        .filter(|(id, owner)| {
+            more_statements(by_id[id], by_id[owner].desc == OT::Table)
+        })
         .collect();
     lost.sort();
     for (id, owner) in lost {
@@ -1117,7 +1119,7 @@ fn entry_part<'a>(
             }
             _ => false,
         };
-    if again && more_statements(entry) {
+    if again && more_statements(entry, relation.desc == OT::Table) {
         return Err(more_statements_reason(&label));
     }
     // a part that the project does not have is dropped as the table
@@ -1197,18 +1199,34 @@ fn entry_part<'a>(
     Ok(())
 }
 
-/// True when `entry` has statements after its CREATE that the project
-/// does not keep: the enabled state of a trigger (ALTER TABLE ...
-/// DISABLE TRIGGER), or ALTER TABLE ... CLUSTER ON and SET STATISTICS
-/// of an index. The project keeps the enabled state of a rule and the
-/// replica identity of a table
-fn more_statements(entry: &libpgdump::Entry) -> bool {
+/// True when `entry`, a part of a table when `table` is true, has
+/// statements after its CREATE that the project does not keep: the
+/// enabled state of a trigger (ALTER TABLE ... DISABLE TRIGGER), SET
+/// STATISTICS of an index, or ALTER TABLE ... CLUSTER ON of a
+/// materialized view's index. The project keeps the enabled state of a
+/// rule, and the replica identity and CLUSTER ON of a table
+fn more_statements(entry: &libpgdump::Entry, table: bool) -> bool {
     entry.desc != OT::Rule
         && entry.defn.as_deref().is_some_and(|defn| {
             crate::ddl::split_statements(defn).iter().skip(1).any(
                 |statement| {
                     !statement.contains(" REPLICA IDENTITY USING INDEX ")
+                        && (!table || !cluster_on(statement))
                 },
+            )
+        })
+}
+
+/// True when `statement` parses as ALTER TABLE ... CLUSTER ON. The
+/// parse, not a text search, identifies it, because a quoted name can
+/// contain the words CLUSTER ON
+fn cluster_on(statement: &str) -> bool {
+    crate::ddl::Parser::new()
+        .and_then(|mut parser| parser.parse(statement))
+        .is_ok_and(|parsed| {
+            matches!(
+                parsed.as_slice(),
+                [crate::ddl::Statement::ClusterOn { .. }]
             )
         })
 }
@@ -1716,7 +1734,7 @@ mod tests {
                 OT::Index,
                 "i",
                 "CREATE INDEX i ON test.t USING btree (test.f(id));\n\n\
-                 ALTER TABLE test.t CLUSTER ON i;\n",
+                 ALTER INDEX test.i ALTER COLUMN 1 SET STATISTICS 100;\n",
                 "DROP INDEX test.i;\n",
                 "INDEX test.i",
             ),
@@ -1741,6 +1759,53 @@ mod tests {
             assert!(dependents.labels.is_empty());
             assert!(!resolutions.contains_key(&3));
         }
+    }
+
+    /// Only a parsed CLUSTER ON is one; a quoted name that contains
+    /// the words is not
+    #[test]
+    fn cluster_on_is_identified_by_its_parse() {
+        assert!(cluster_on("ALTER TABLE test.t CLUSTER ON i;\n"));
+        assert!(!cluster_on(
+            "ALTER INDEX test.\"i CLUSTER ON x\" ALTER COLUMN 1 \
+             SET STATISTICS 100;\n"
+        ));
+        assert!(!cluster_on("ALTER TABLE test.t DISABLE TRIGGER tg;\n"));
+    }
+
+    /// The project keeps the CLUSTER ON of a table's index, so the
+    /// index is made again, and the table marks it again
+    #[test]
+    fn a_table_index_keeps_its_cluster_mark() {
+        let mut json = table("0");
+        json["cluster_on"] = serde_json::json!("i");
+        let project = project(vec![
+            item(0, ObjectType::Function, function("integer")),
+            item(3, ObjectType::Table, json),
+        ]);
+        let mut snapshot =
+            libpgdump::new("test", "UTF8", "18.0").expect("new dump");
+        let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
+        let t = entry(&mut snapshot, OT::Table, "t", None, &[]);
+        entry_with(
+            &mut snapshot,
+            OT::Index,
+            "i",
+            "CREATE INDEX i ON test.t USING btree (test.f(id));\n\n\
+             ALTER TABLE test.t CLUSTER ON i;\n",
+            Some("DROP INDEX test.i;\n"),
+            &[t, f],
+        );
+        let (dependents, resolutions) =
+            run(&project, &mut diff(&project), &snapshot);
+        assert!(dependents.refused.is_empty(), "{:?}", dependents.refused);
+        let Resolution::Statements(alters) = &resolutions[&3] else {
+            panic!("the table changes in place");
+        };
+        assert_eq!(
+            alters.last().map(|alter| alter.sql.as_str()),
+            Some("ALTER TABLE test.t CLUSTER ON i;\n")
+        );
     }
 
     /// An index that calls the function and that the project does not

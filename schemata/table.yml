@@ -523,6 +523,13 @@ properties:
             type: string
         required: [index]
         additionalProperties: false
+  cluster_on:
+    title: Cluster On
+    description: >
+      The index, or primary key or unique constraint, that CLUSTER uses
+      when it is given no index (ALTER TABLE ... CLUSTER ON). Absent
+      means no index is marked.
+    type: string
   policies:
     title: Policies
     description: An array of row-level security policies on the table

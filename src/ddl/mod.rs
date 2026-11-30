@@ -190,6 +190,12 @@ pub enum Statement {
         table: QualifiedName,
         identity: Option<models::ReplicaIdentity>,
     },
+    /// ALTER TABLE ... CLUSTER ON index; `None` for SET WITHOUT
+    /// CLUSTER
+    ClusterOn {
+        table: QualifiedName,
+        index: Option<String>,
+    },
     /// ALTER TABLE ... [ENABLE | DISABLE | [NO] FORCE] ROW LEVEL
     /// SECURITY; each statement sets one of the two
     RowSecurity {
