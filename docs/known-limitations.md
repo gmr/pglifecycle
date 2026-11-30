@@ -83,8 +83,10 @@ These limits are new on this page:
   are not a change. With `--dump`, deploy compares the text. Deploy
   also compares the text when it does not send the value to the
   server (a bound that is not a literal, for example), when the server
-  cannot make the temporary table, and for the default of a domain.
-  Write them as `pull` writes them.
+  cannot make the temporary table, for the default of a domain, and
+  for the default that a child table gives an inherited column that
+  it does not declare (`column_defaults`). Write them as `pull` writes
+  them.
 
 ## Deploy: order and rebuild limits
 

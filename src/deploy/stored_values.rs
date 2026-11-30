@@ -17,6 +17,9 @@
 //! The server runs each statement, thus deploy first parses it and
 //! sends it only when it has the shape that deploy makes: the project
 //! value stays in its place and adds no column, constraint or clause.
+//! Then the server checks that each statement is one CREATE TABLE
+//! before any statement runs (see [`super::view_query::execute`]), and
+//! a statement timeout limits each statement.
 //! The server evaluates a partition bound when it makes the partition,
 //! thus deploy sends only a bound of literals. It sends a default with
 //! a function call, because the server does not evaluate a default when
@@ -30,30 +33,120 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::diff::canonical_casts;
-use super::view_query::{dollar_tag, run_each};
-use crate::build::{render_partition_column, render_partition_for_values};
+use super::view_query::{execute_like, run_each};
+use crate::build::{
+    render_default, render_partition_column, render_partition_for_values,
+};
 use crate::cli;
 use crate::ddl::{QualifiedName, Statement};
 use crate::models::{
-    Definition, Table, TablePartition, TablePartitionBehavior,
+    Column, Definition, Table, TablePartition, TablePartitionBehavior,
+    TablePartitionColumn,
 };
 use crate::project::Project;
 use crate::pull::Assembly;
 use crate::utils::quote_ident;
 
-/// A DO statement that runs `sql`. psql reads the script and acts on a
-/// `\` command or a `:name` variable that is not in quotes. Thus `sql`
-/// is only in a dollar quote, and psql does not read it. The tag of
-/// each dollar quote does not occur in `sql`; the two tags are
-/// different. [`super::view_query::execute`] runs only a CREATE VIEW,
-/// thus this module has its own DO statement; the shape checks below
-/// make sure that `sql` is only the statements that deploy makes
-fn execute(sql: &str) -> String {
-    let inner = dollar_tag(sql, "pgl_q");
-    let outer = dollar_tag(sql, "pgl_o");
-    // `sql` ends with a line break, thus the end of the text and the
-    // closing tag do not make one more tag together
-    format!("DO {outer} BEGIN EXECUTE {inner}{sql}{inner}; END {outer};")
+/// The psql statements that run each statement of `statements`. The
+/// server checks that each is one CREATE TABLE and no more
+fn probe(statements: &[&str]) -> String {
+    let mut sql = String::from("SET LOCAL statement_timeout = '30s';");
+    for statement in statements {
+        sql.push('\n');
+        sql.push_str(&execute_like(
+            &format!("{statement}\n"),
+            "CREATE TEMP TABLE pglifecycle_one (c integer)",
+        ));
+    }
+    sql
+}
+
+/// The probe for default `default` of a column of type `data_type`, as
+/// build writes the default, and the SQL expression that gives the
+/// stored form. None when the statement does not have its shape
+fn default_probe(
+    n: usize,
+    data_type: &str,
+    default: &Value,
+) -> Option<(String, String)> {
+    let default = render_default(default);
+    let create = format!(
+        "CREATE TEMP TABLE pglifecycle_stored_{n} (c {data_type} DEFAULT \
+         {default})"
+    );
+    default_shape(&create, n, data_type, &default).then(|| {
+        (
+            probe(&[&create]),
+            format!(
+                "(SELECT pg_catalog.pg_get_expr(adbin, adrelid) \
+                 FROM pg_catalog.pg_attrdef WHERE adrelid = \
+                 'pg_temp.pglifecycle_stored_{n}'::pg_catalog.regclass)"
+            ),
+        )
+    })
+}
+
+/// The probe for the bound of partition `p` of `table`, partitioned
+/// by `by`, and the SQL expression that gives the stored form. The
+/// temporary parent has the project types of the key columns, or of
+/// all columns when the key has an expression. None when the bound is
+/// not literals or a statement does not have its shape
+fn bound_probe(
+    n: usize,
+    table: &Table,
+    by: &TablePartitionBehavior,
+    p: &TablePartition,
+) -> Option<(String, String)> {
+    if !literal_bound(p) {
+        return None;
+    }
+    let names: Option<Vec<&str>> = by
+        .columns
+        .iter()
+        .map(|c| match c {
+            TablePartitionColumn::Name(name)
+            | TablePartitionColumn::Detailed {
+                name: Some(name), ..
+            } => Some(name.as_str()),
+            TablePartitionColumn::Detailed { .. } => None,
+        })
+        .collect();
+    let columns: Vec<&Column> = table
+        .columns
+        .iter()
+        .flatten()
+        .filter(|c| names.as_ref().is_none_or(|n| n.contains(&&*c.name)))
+        .collect();
+    let key: Vec<String> =
+        by.columns.iter().map(render_partition_column).collect();
+    let parent = format!(
+        "CREATE TEMP TABLE pglifecycle_stored_{n} ({}) PARTITION BY {} ({})",
+        columns
+            .iter()
+            .map(|c| format!("{} {}", quote_ident(&c.name), c.data_type))
+            .collect::<Vec<_>>()
+            .join(", "),
+        by.partition_type,
+        key.join(", ")
+    );
+    let child = format!(
+        "CREATE TEMP TABLE pglifecycle_stored_{n}_p PARTITION OF \
+         pglifecycle_stored_{n} {}",
+        render_partition_for_values(p)
+    );
+    if !parent_shape(&parent, n, &columns, by, &key)
+        || !child_shape(&child, n, p)
+    {
+        return None;
+    }
+    Some((
+        probe(&[&parent, &child]),
+        format!(
+            "(SELECT pg_catalog.pg_get_expr(relpartbound, oid) \
+             FROM pg_catalog.pg_class WHERE oid = \
+             'pg_temp.pglifecycle_stored_{n}_p'::pg_catalog.regclass)"
+        ),
+    ))
 }
 
 /// A project value that the server deparses
@@ -97,7 +190,7 @@ pub(super) fn deparse(
             continue;
         };
         for (column, c) in table.columns.iter().flatten().enumerate() {
-            let Some(Value::String(default)) = &c.default else {
+            let Some(value @ Value::String(default)) = &c.default else {
                 continue;
             };
             let Some(stored @ Value::String(text)) = db
@@ -112,22 +205,11 @@ pub(super) fn deparse(
             if canonical_casts(default) == canonical_casts(text) {
                 continue;
             }
-            let n = items.len();
-            let create = format!(
-                "CREATE TEMP TABLE pglifecycle_stored_{n} (c {} DEFAULT {})\n",
-                c.data_type, default
-            );
-            if !default_shape(&create, n, &c.data_type, default) {
+            let Some(item) = default_probe(items.len(), &c.data_type, value)
+            else {
                 continue;
-            }
-            items.push((
-                execute(&create),
-                format!(
-                    "(SELECT pg_catalog.pg_get_expr(adbin, adrelid) \
-                     FROM pg_catalog.pg_attrdef WHERE adrelid = \
-                     'pg_temp.pglifecycle_stored_{n}'::pg_catalog.regclass)"
-                ),
-            ));
+            };
+            items.push(item);
             pending.push(Pending::Default {
                 index,
                 column,
@@ -144,44 +226,15 @@ pub(super) fn deparse(
             else {
                 continue;
             };
-            let bound = render_partition_for_values(p);
-            if bound == render_partition_for_values(stored) {
-                continue;
-            }
-            if !literal_bound(p) {
-                continue;
-            }
-            let n = items.len();
-            let columns: Vec<String> =
-                by.columns.iter().map(render_partition_column).collect();
-            let like = format!(
-                "{}.{}",
-                quote_ident(&db.schema),
-                quote_ident(&db.name)
-            );
-            let parent = format!(
-                "CREATE TEMP TABLE pglifecycle_stored_{n} (LIKE {like}) \
-                 PARTITION BY {} ({})",
-                by.partition_type,
-                columns.join(", ")
-            );
-            let child = format!(
-                "CREATE TEMP TABLE pglifecycle_stored_{n}_p PARTITION OF \
-                 pglifecycle_stored_{n} {bound}"
-            );
-            if !parent_shape(&parent, n, &like, by, &columns)
-                || !child_shape(&child, n, p)
+            if render_partition_for_values(p)
+                == render_partition_for_values(stored)
             {
                 continue;
             }
-            items.push((
-                execute(&format!("{parent};\n{child}\n")),
-                format!(
-                    "(SELECT pg_catalog.pg_get_expr(relpartbound, oid) \
-                     FROM pg_catalog.pg_class WHERE oid = \
-                     'pg_temp.pglifecycle_stored_{n}_p'::pg_catalog.regclass)"
-                ),
-            ));
+            let Some(item) = bound_probe(items.len(), table, by, p) else {
+                continue;
+            };
+            items.push(item);
             pending.push(Pending::Bound {
                 index,
                 partition,
@@ -299,33 +352,40 @@ fn default_shape(
         }))
 }
 
-/// Whether `create` makes temporary table `n` LIKE `like`, partitioned
-/// by `by` on `columns`, and with no other column, constraint or clause
+/// Whether `create` makes temporary table `n` with only `columns`,
+/// each with only its name and type, partitioned by `by` on `key`, and
+/// with no other constraint or clause
 fn parent_shape(
     create: &str,
     n: usize,
-    like: &str,
+    columns: &[&Column],
     by: &TablePartitionBehavior,
-    columns: &[String],
+    key: &[String],
 ) -> bool {
     let Some(Statement::CreateTable(mut table)) = parse_one(create) else {
         return false;
     };
-    let Some(key) = table.partition.take() else {
+    let Some(parsed) = table.partition.take() else {
         return false;
     };
-    key.partition_type.eq_ignore_ascii_case(&by.partition_type)
-        && key
+    let columns: Vec<Value> = columns
+        .iter()
+        .map(|c| json!({"name": c.name, "data_type": c.data_type}))
+        .collect();
+    parsed
+        .partition_type
+        .eq_ignore_ascii_case(&by.partition_type)
+        && parsed
             .columns
             .iter()
             .map(render_partition_column)
-            .eq(columns.iter().cloned())
+            .eq(key.iter().cloned())
         && serde_json::to_value(&*table).ok()
             == Some(json!({
                 "name": format!("pglifecycle_stored_{n}"),
                 "schema": "",
                 "owner": "",
-                "like_table": {"name": like},
+                "columns": columns,
             }))
 }
 
@@ -518,33 +578,166 @@ mod tests {
         }
     }
 
+    fn range_table(at: &str) -> Table {
+        serde_json::from_value(json!({
+            "name": "t",
+            "schema": "public",
+            "owner": "postgres",
+            "columns": [
+                {"name": "id", "data_type": "integer"},
+                {"name": "at", "data_type": at},
+            ],
+            "partition": {"type": "RANGE", "columns": ["at"]},
+        }))
+        .unwrap()
+    }
+
+    fn range_partition() -> TablePartition {
+        let mut p = partition(json!(null));
+        p.for_values_in = None;
+        p.for_values_from = Some(json!("2020-01-01"));
+        p.for_values_to = Some(json!("2021-01-01"));
+        p
+    }
+
     #[test]
     fn refuses_a_parent_out_of_its_shape() {
-        let by = TablePartitionBehavior {
-            partition_type: "RANGE".into(),
-            columns: vec![crate::models::TablePartitionColumn::Name(
-                "a".into(),
-            )],
-        };
-        let columns = vec!["a".to_string()];
-        let like = "public.t";
+        let table = range_table("timestamp");
+        let by = table.partition.as_ref().unwrap();
+        let columns: Vec<&Column> =
+            table.columns.iter().flatten().skip(1).collect();
+        let key = vec!["at".to_string()];
         let make = |key: &str| {
             format!(
-                "CREATE TEMP TABLE pglifecycle_stored_0 (LIKE {like}) \
+                "CREATE TEMP TABLE pglifecycle_stored_0 (at timestamp) \
                  PARTITION BY {key}"
             )
         };
-        assert!(parent_shape(&make("RANGE (a)"), 0, like, &by, &columns));
-        for key in [
-            "RANGE (a) WITH (fillfactor = 10)",
-            "RANGE (a) TABLESPACE pg_default",
-            "RANGE (a) INHERITS (t)",
-            "RANGE (a, b)",
+        assert!(parent_shape(&make("RANGE (at)"), 0, &columns, by, &key));
+        for partition_by in [
+            "RANGE (at) WITH (fillfactor = 10)",
+            "RANGE (at) TABLESPACE pg_default",
+            "RANGE (at) INHERITS (t)",
+            "RANGE (at, b)",
         ] {
             assert!(
-                !parent_shape(&make(key), 0, like, &by, &columns),
-                "{key}"
+                !parent_shape(&make(partition_by), 0, &columns, by, &key),
+                "{partition_by}"
             );
         }
+        let mut column = columns[0].clone();
+        column.data_type = "timestamp, b int".into();
+        let create = "CREATE TEMP TABLE pglifecycle_stored_0 \
+                      (at timestamp, b int) PARTITION BY RANGE (at)";
+        assert!(!parent_shape(create, 0, &[&column], by, &key));
+    }
+
+    /// The temporary parent has the key type of the project, not of
+    /// the database: a bound on a key that changes from timestamp to
+    /// timestamptz is stored in another form
+    #[test]
+    fn makes_the_parent_with_the_project_key_types() {
+        let table = range_table("timestamp with time zone");
+        let by = table.partition.as_ref().unwrap();
+        let (sql, _) = bound_probe(0, &table, by, &range_partition()).unwrap();
+        assert!(
+            sql.contains(
+                "CREATE TEMP TABLE pglifecycle_stored_0 (at timestamp with \
+                 time zone) PARTITION BY RANGE (at)\n"
+            ),
+            "{sql}"
+        );
+    }
+
+    /// The default goes to the server as build writes it: a plain
+    /// string on a text column is a quoted literal
+    #[test]
+    fn sends_the_default_as_build_writes_it() {
+        let (sql, _) = default_probe(0, "text", &json!("TRUE")).unwrap();
+        assert!(
+            sql.contains(
+                "CREATE TEMP TABLE pglifecycle_stored_0 (c text DEFAULT \
+                 'TRUE')\n"
+            ),
+            "{sql}"
+        );
+        assert!(sql.starts_with("SET LOCAL statement_timeout = '30s';\n"));
+    }
+
+    /// The server, and not the parser of deploy, refuses a probe with a
+    /// second statement, before any statement runs, and the bound of
+    /// the project key type and the default as build writes it are
+    /// stored in their own form. The COPY writes a file on the server,
+    /// which a rollback does not remove. Needs PostgreSQL in PGHOST,
+    /// PGPORT and PGUSER as a superuser; bin/deploy-gates runs it
+    #[test]
+    #[ignore = "needs a PostgreSQL server; bin/deploy-gates runs it"]
+    fn the_server_refuses_a_smuggled_statement() {
+        let file = "/tmp/pglifecycle-smuggled-stored";
+        let copy = format!("COPY (SELECT 1) TO '{file}'");
+        let parent = "CREATE TEMP TABLE pglifecycle_stored_1 (a integer) \
+                      PARTITION BY LIST (a)";
+        let table = range_table("timestamp with time zone");
+        let by = table.partition.as_ref().unwrap();
+        let items = [
+            (
+                probe(&[&format!(
+                    "CREATE TEMP TABLE pglifecycle_stored_0 (c integer); \
+                     {copy}"
+                )]),
+                String::from("'made'"),
+            ),
+            (
+                probe(&[
+                    parent,
+                    &format!(
+                        "CREATE TEMP TABLE pglifecycle_stored_1_p PARTITION \
+                         OF pglifecycle_stored_1 FOR VALUES IN (1); {copy}"
+                    ),
+                ]),
+                String::from("'made'"),
+            ),
+            (probe(&[&copy]), String::from("'made'")),
+            default_probe(3, "text", &json!("TRUE")).unwrap(),
+            bound_probe(4, &table, by, &range_partition()).unwrap(),
+        ];
+        let conn = cli::Connection {
+            dbname: None,
+            host: None,
+            port: None,
+            username: None,
+            no_password: true,
+            password: false,
+            role: None,
+        };
+        let results = run_each(&items, &conn).unwrap();
+        for result in &results[..2] {
+            let Err((reason, _)) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(reason, "cannot open multi-query plan as cursor");
+        }
+        let Err((reason, _)) = &results[2] else {
+            panic!("{:?}", results[2]);
+        };
+        assert_eq!(reason, "cannot open COPY query as cursor");
+        assert_eq!(results[3], Ok(String::from("'TRUE'::text")));
+        let Ok(bound) = &results[4] else {
+            panic!("{:?}", results[4]);
+        };
+        assert_ne!(
+            bound,
+            "FOR VALUES FROM ('2020-01-01 00:00:00') TO \
+             ('2021-01-01 00:00:00')"
+        );
+        assert!(bound.starts_with("FOR VALUES FROM ('2020-01-01 00:00:00"));
+        let check = std::process::Command::new("psql")
+            .args(["-X", "-A", "-t", "-c"])
+            .arg(format!(
+                "SELECT pg_catalog.pg_stat_file('{file}', true) IS NULL"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "t");
     }
 }

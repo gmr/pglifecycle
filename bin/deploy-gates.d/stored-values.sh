@@ -8,6 +8,11 @@
 # 1. Hand-written defaults and bounds give an empty plan after one
 #    deploy.
 # 2. A real change to a default or a bound is still a change.
+# 3. The server refuses a probe with a smuggled second statement
+#    before any statement runs, and makes the temporary parent with
+#    the key types of the project. The test is in
+#    src/deploy/stored_values.rs; cargo test ignores it because it
+#    needs a server.
 
 table="${WORKDIR}/project/tables/test/stored_values.yaml"
 mkdir -p "${table%/*}"
@@ -72,3 +77,7 @@ rm "${table}"
 psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \
     -c "DROP TABLE test.stored_values;"
 expect_empty_plan "the stored-values step leaves the database unchanged"
+
+cargo test --quiet --lib -- --ignored \
+    deploy::stored_values::tests::the_server_
+echo "Convergence gate passed: the server checks each stored-value probe"
