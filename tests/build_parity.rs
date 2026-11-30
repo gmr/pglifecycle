@@ -110,6 +110,12 @@ const DEVIATIONS: &[(&str, &str, &str)] = &[
     ("MATERIALIZED VIEW", "test", "user_addresses"),
     // deviation 95: the same for a view
     ("VIEW", "test", "user_addresses"),
+    // deviation 142: a routine comment names the full signature
+    (
+        "COMMENT",
+        "test",
+        "utf8_to_latin1(integer, integer, cstring, internal, integer)",
+    ),
 ];
 
 /// Deviation 17: entries whose *drop* statement was corrected, with
@@ -331,6 +337,15 @@ const CORRECTED: &[(&str, &str, &str, &str)] = &[
     ),
     // deviation 95: one `;` at the end, also asserted below
     ("VIEW", "test", "user_addresses", "country = 'US';\n"),
+    // deviation 142
+    (
+        "COMMENT",
+        "test",
+        "utf8_to_latin1(integer, integer, cstring, internal, integer)",
+        "COMMENT ON FUNCTION test.utf8_to_latin1(IN source_encoding_id \
+         INTEGER, IN destination_encoding_id INTEGER, IN source CSTRING, \
+         IN destination INTERNAL, IN source_length INTEGER) IS",
+    ),
 ];
 
 /// (tag, comment) for COMMENT ON COLUMN entries: build now emits these
@@ -1091,7 +1106,9 @@ const OUTSIDE_CORRECTED: &[(&str, &str, &str, &str, &str)] = &[
         "COMMENT",
         "test",
         "f(x)",
-        "COMMENT ON FUNCTION test.\"f(x)\" IS $$Parentheses$$;\n;\n",
+        // deviation 142: the comment names the signature
+        "COMMENT ON FUNCTION test.\"f(x)\"(IN integer) IS \
+         $$Parentheses$$;\n;\n",
         "",
     ),
     (
@@ -1113,7 +1130,9 @@ const OUTSIDE_CORRECTED: &[(&str, &str, &str, &str, &str)] = &[
         "COMMENT",
         "test",
         "g\"(y",
-        "COMMENT ON FUNCTION test.\"g\"\"(y\" IS $$A quote$$;\n;\n",
+        // deviation 142: the comment names the signature
+        "COMMENT ON FUNCTION test.\"g\"\"(y\"(IN text) IS \
+         $$A quote$$;\n;\n",
         "",
     ),
     (
