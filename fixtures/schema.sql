@@ -1155,6 +1155,17 @@ CREATE PROCEDURE "Quoted Schema"."Quoted Proc"() LANGUAGE sql AS $$
  SELECT 1;
 $$;
 COMMENT ON PROCEDURE "Quoted Schema"."Quoted Proc"() IS 'A quoted procedure';
+-- overloads with comments: a comment must name the argument types
+CREATE FUNCTION "Quoted Schema".overloaded(n INTEGER) RETURNS INTEGER
+    LANGUAGE sql IMMUTABLE AS $$
+ SELECT n;
+$$;
+COMMENT ON FUNCTION "Quoted Schema".overloaded(INTEGER) IS 'The integer one';
+CREATE FUNCTION "Quoted Schema".overloaded(t TEXT) RETURNS TEXT
+    LANGUAGE sql IMMUTABLE AS $$
+ SELECT t;
+$$;
+COMMENT ON FUNCTION "Quoted Schema".overloaded(TEXT) IS 'The text one';
 -- routines whose names have "(" or '"': the argument list is the
 -- parenthesized text at the end of a tag, not the text after the
 -- first "("

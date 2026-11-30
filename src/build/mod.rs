@@ -455,6 +455,13 @@
 //!      constant such as `$$subscribed$$` ended the quote early and did
 //!      not parse. A body without `$$` keeps `$$`. No test-project
 //!      routine holds `$$`.
+//! 142. The `COMMENT ON FUNCTION` statement of a function with
+//!      `parameters` names the full signature, as the procedure
+//!      comment and the security label already did. The Python named
+//!      only the function, and PostgreSQL refuses that name when the
+//!      schema has more than one function with it. The test-project
+//!      `utf8_to_latin1` comment now names its parameters and their
+//!      modes.
 
 pub(crate) mod acls;
 mod calls;
@@ -744,8 +751,8 @@ impl Builder {
 
     /// Like [`add_item`], but lets the caller supply the exact object
     /// reference (e.g. with an `(argtypes)` signature) used in the
-    /// item's `COMMENT ON` statement, for object types whose comment
-    /// target isn't just `namespace.tag`.
+    /// item's `COMMENT ON` and `SECURITY LABEL` statements, for object
+    /// types whose target isn't just `namespace.tag`.
     fn add_item_with_comment_target(
         &mut self,
         item: &Item,
@@ -753,28 +760,6 @@ impl Builder {
         drop_stmt: Vec<String>,
         no_owner: bool,
         comment_target: Option<String>,
-    ) -> Result<(), String> {
-        let label_target = comment_target.clone();
-        self.add_item_with_targets(
-            item,
-            defn,
-            drop_stmt,
-            no_owner,
-            comment_target,
-            label_target,
-        )
-    }
-
-    /// Like [`add_item_with_comment_target`], but with a different
-    /// object reference for the `SECURITY LABEL` statements
-    fn add_item_with_targets(
-        &mut self,
-        item: &Item,
-        defn: Vec<String>,
-        drop_stmt: Vec<String>,
-        no_owner: bool,
-        comment_target: Option<String>,
-        label_target: Option<String>,
     ) -> Result<(), String> {
         let namespace =
             item.definition.schema().unwrap_or_default().to_string();
@@ -804,7 +789,7 @@ impl Builder {
                 &owner,
                 dump_id,
                 comment,
-                comment_target,
+                comment_target.clone(),
             )?;
         }
         if let Some(labels) = item.definition.security_labels() {
@@ -815,7 +800,7 @@ impl Builder {
                 &owner,
                 dump_id,
                 labels,
-                label_target,
+                comment_target,
             )?;
         }
         Ok(())
@@ -1705,8 +1690,8 @@ impl Builder {
         // default comment target (`namespace.d.name`) computed in
         // `add_comment` — i.e. for the bare, unparenthesized
         // zero-argument case below, where `()` must be appended for a
-        // valid `COMMENT ON FUNCTION`, and for a procedure with
-        // parameters.
+        // valid `COMMENT ON FUNCTION`. With parameters, the target is
+        // the full signature (set after the match).
         // the signature without defaults, for the stored drop statement
         let mut drop_name = None;
         let (func_name, comment_target) = match &d.parameters {
@@ -1733,14 +1718,7 @@ impl Builder {
                 drop_name =
                     Some(format!("{base}({})", render(false).join(", ")));
                 let func_name = format!("{base}({})", render(true).join(", "));
-                // a name with no argument types that has a `(`, such as
-                // `f(x)`, is not a signature in the comment target
-                let comment_target = (bare == d.name && bare.contains('('))
-                    .then(|| match d.schema.is_empty() {
-                        true => base.clone(),
-                        false => format!("{}.{base}", quote_ident(&d.schema)),
-                    });
-                (func_name, comment_target)
+                (func_name, None)
             }
             // no structured `parameters`: `d.name` may already carry an
             // embedded `(argtypes)` signature (the on-disk convention for
@@ -1788,31 +1766,24 @@ impl Builder {
             Some(name) => name.clone(),
             None => qualified.clone(),
         };
-        // a procedure comment names the full signature, so that it
-        // identifies one overload (functions keep the bare name for
-        // parity)
+        // a comment and a security label name the full signature, so
+        // that they identify one overload: PostgreSQL refuses a bare
+        // name when the schema has more than one routine of that name
+        // (deviation 142)
         let comment_target = match &drop_name {
-            Some(_) if procedure => Some(drop_target.clone()),
-            _ => comment_target,
-        };
-        // a security label names the full signature, so that it
-        // identifies one overload: PostgreSQL refuses a bare name when
-        // the schema has more than one routine of that name
-        let label_target = match &drop_name {
             Some(_) => Some(drop_target.clone()),
-            None => comment_target.clone(),
+            None => comment_target,
         };
-        // raw SQL keeps the bare comment target for parity. Its security
-        // labels name the signature when `parameters` gives one; without
-        // `parameters`, `()` can be wrong, thus they keep the bare name
+        // raw SQL names the signature only when `parameters` gives one;
+        // without `parameters`, `()` can be wrong, thus it keeps the
+        // bare name
         if let Some(sql) = &d.sql {
-            return self.add_item_with_targets(
+            return self.add_item_with_comment_target(
                 item,
                 vec![sql.clone()],
                 vec![],
                 false,
-                None,
-                drop_name.and(label_target),
+                drop_name.and(comment_target),
             );
         }
         let drop = vec![format!("DROP {kind}"), drop_target];
@@ -1878,13 +1849,12 @@ impl Builder {
         // AS and its string
         if let Some(body) = &d.sql_body {
             create.push(body.clone());
-            return self.add_item_with_targets(
+            return self.add_item_with_comment_target(
                 item,
                 create,
                 drop,
                 false,
                 comment_target,
-                label_target,
             );
         }
         create.push("AS".into());
@@ -1896,13 +1866,12 @@ impl Builder {
                 .is_some_and(|l| l.eq_ignore_ascii_case("internal"))
         {
             create.push(postgres_value(&Value::String(definition.clone())));
-            return self.add_item_with_targets(
+            return self.add_item_with_comment_target(
                 item,
                 create,
                 drop,
                 false,
                 comment_target,
-                label_target,
             );
         }
         // a body that holds `$$` gets another tag (deviation 138)
@@ -1913,13 +1882,12 @@ impl Builder {
                 false => format!("$${body}$$"),
             };
             let create_sql = vec![format!("{} {body}", create.join(" "))];
-            return self.add_item_with_targets(
+            return self.add_item_with_comment_target(
                 item,
                 create_sql,
                 drop,
                 false,
                 comment_target,
-                label_target,
             );
         }
         if let (Some(object_file), Some(link_symbol)) =
@@ -1931,13 +1899,12 @@ impl Builder {
                 postgres_value(&Value::String(link_symbol.clone()))
             ));
         }
-        self.add_item_with_targets(
+        self.add_item_with_comment_target(
             item,
             create,
             drop,
             false,
             comment_target,
-            label_target,
         )
     }
 
@@ -7385,6 +7352,47 @@ mod tests {
     }
 
     #[test]
+    fn comments_overloaded_functions_with_signature() {
+        let overload = |data_type: &str| -> Item {
+            let function: crate::models::Function =
+                serde_json::from_value(json!({
+                    "name": "new_list",
+                    "schema": "test",
+                    "owner": "app",
+                    "parameters": [
+                        {"mode": "IN", "name": "a", "data_type": data_type},
+                    ],
+                    "returns": "integer",
+                    "language": "sql",
+                    "definition": "SELECT 1",
+                    "comment": data_type,
+                }))
+                .unwrap();
+            Item {
+                id: 1,
+                desc: ObjectType::Function,
+                definition: Definition::Function(function),
+                dependencies: BTreeSet::new(),
+            }
+        };
+        // each comment names its overload (deviation 142)
+        assert_eq!(
+            comment_defns(&overload("integer")),
+            vec![
+                "COMMENT ON FUNCTION test.new_list(IN a integer) IS \
+                 $$integer$$;\n;\n"
+            ]
+        );
+        assert_eq!(
+            comment_defns(&overload("text")),
+            vec![
+                "COMMENT ON FUNCTION test.new_list(IN a text) IS \
+                 $$text$$;\n;\n"
+            ]
+        );
+    }
+
+    #[test]
     fn raw_sql_function_labels_name_the_signature() {
         let function: crate::models::Function =
             serde_json::from_value(json!({
@@ -7406,10 +7414,10 @@ mod tests {
             definition: Definition::Function(function),
             dependencies: BTreeSet::new(),
         };
-        // the comment keeps the bare name for parity
+        // the comment names the signature (deviation 142)
         assert_eq!(
             comment_defns(&item),
-            vec!["COMMENT ON FUNCTION test.f IS $$raw$$;\n;\n"]
+            vec!["COMMENT ON FUNCTION test.f(IN a integer) IS $$raw$$;\n;\n"]
         );
         let dump = libpgdump::new("t", "UTF-8", "18.0").unwrap();
         let mut builder = Builder {
