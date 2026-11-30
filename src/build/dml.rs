@@ -64,6 +64,11 @@ fn add_file(
         .iter()
         .map(String::from)
         .collect();
+    // an empty file has no columns; COPY with an empty column list
+    // does not restore, so add no data
+    if columns.is_empty() {
+        return Ok(());
+    }
     let mut restarts: Vec<(Restart, usize)> = restarts(project, schema, table)
         .into_iter()
         .filter_map(|r| {
