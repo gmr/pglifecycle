@@ -3,7 +3,9 @@
 //! becomes a TABLE DATA entry of the table. The first line of the file
 //! names the columns. A value is written as it is, so `\N` is NULL.
 //! When a sequence is owned by a column of the table, a SEQUENCE SET
-//! entry restarts it after the largest value of that column.
+//! entry restarts it after the last value of that column in the
+//! direction of the sequence. A column that the file does not name
+//! gets its default, so its sequence is not restarted.
 
 use std::path::Path;
 
@@ -62,18 +64,13 @@ fn add_file(
         .iter()
         .map(String::from)
         .collect();
-    let mut restarts = restarts(project, schema, table);
-    let mut indexes = Vec::with_capacity(restarts.len());
-    for restart in &restarts {
-        indexes.push(
-            columns
-                .iter()
-                .position(|c| *c == restart.column)
-                .ok_or_else(|| {
-                    error(format!("no column {}", restart.column))
-                })?,
-        );
-    }
+    let mut restarts: Vec<(Restart, usize)> = restarts(project, schema, table)
+        .into_iter()
+        .filter_map(|r| {
+            let index = columns.iter().position(|c| *c == r.column)?;
+            Some((r, index))
+        })
+        .collect();
     let mut data = String::new();
     let mut record = csv::StringRecord::new();
     while reader
@@ -87,14 +84,18 @@ fn add_file(
             push_copy_value(&mut data, value);
         }
         data.push('\n');
-        for (restart, &index) in restarts.iter_mut().zip(&indexes) {
-            let value = record[index].trim();
+        for (restart, index) in &mut restarts {
+            let value = record[*index].trim();
             if value == "\\N" {
                 continue;
             }
             let value: i64 =
                 value.parse().map_err(|e| error(format!("{e}")))?;
-            restart.last_value = restart.last_value.max(Some(value));
+            restart.last_value = Some(match restart.last_value {
+                None => value,
+                Some(last) if restart.descending => last.min(value),
+                Some(last) => last.max(value),
+            });
         }
     }
     // pg_dump ends the data with the end-of-data marker; a restore to
@@ -122,20 +123,14 @@ fn add_file(
         .map_err(|e| error(e.to_string()))?;
     dump.set_entry_data(data_id, data.into_bytes())
         .map_err(|e| error(e.to_string()))?;
-    for restart in restarts {
+    for (restart, _) in restarts {
         // an empty column leaves the sequence as it is
         let Some(last_value) = restart.last_value else {
             continue;
         };
-        let value = last_value
-            .checked_add(1)
-            .ok_or_else(|| {
-                error(format!(
-                    "no value after {last_value} for {}",
-                    restart.name
-                ))
-            })?
-            .max(restart.min_value);
+        let value = restart.next_value(last_value).ok_or_else(|| {
+            error(format!("no value after {last_value} for {}", restart.name))
+        })?;
         let depends_on = match &restart.alter {
             Alter::Sequence => dump
                 .lookup_entry(
@@ -188,25 +183,57 @@ enum Alter {
     Identity,
 }
 
-/// A sequence that restarts after the largest value of a column
+/// A sequence that restarts after the last value of a column: the
+/// largest value when it ascends, the smallest when it descends
 struct Restart {
     column: String,
     alter: Alter,
     /// The schema and the name of the sequence
     schema: String,
     name: String,
-    /// The smallest value the sequence can have
+    descending: bool,
+    /// The smallest and the largest value the sequence can have
     min_value: i64,
+    max_value: i64,
     last_value: Option<i64>,
 }
 
-/// The smallest value of a sequence: the minimum it sets, else
-/// PostgreSQL's default for its direction
-fn min_value(min_value: Option<i64>, increment_by: Option<i64>) -> i64 {
-    match (min_value, increment_by) {
-        (Some(value), _) => value,
-        (None, Some(step)) if step < 0 => i64::MIN,
-        _ => 1,
+impl Restart {
+    fn new(
+        column: String,
+        alter: Alter,
+        schema: String,
+        name: String,
+        options: [Option<i64>; 3],
+    ) -> Self {
+        let [increment_by, min_value, max_value] = options;
+        let descending = increment_by.is_some_and(|step| step < 0);
+        // PostgreSQL's defaults for the direction of the sequence
+        let (min_default, max_default) = if descending {
+            (i64::MIN, -1)
+        } else {
+            (1, i64::MAX)
+        };
+        Self {
+            column,
+            alter,
+            schema,
+            name,
+            descending,
+            min_value: min_value.unwrap_or(min_default),
+            max_value: max_value.unwrap_or(max_default),
+            last_value: None,
+        }
+    }
+
+    /// The value after `last_value` in the direction of the sequence,
+    /// not before the start of its range
+    fn next_value(&self, last_value: i64) -> Option<i64> {
+        if self.descending {
+            Some(last_value.checked_sub(1)?.min(self.max_value))
+        } else {
+            Some(last_value.checked_add(1)?.max(self.min_value))
+        }
     }
 }
 
@@ -229,14 +256,13 @@ fn restarts(project: &Project, schema: &str, table: &str) -> Vec<Restart> {
                 if owner_schema != schema || owner_table != table {
                     continue;
                 }
-                restarts.push(Restart {
-                    column: split_sql_name(owned_by).1,
-                    alter: Alter::Sequence,
-                    schema: seq_schema.to_string(),
-                    name: item.definition.name(),
-                    min_value: min_value(s.min_value, s.increment_by),
-                    last_value: None,
-                });
+                restarts.push(Restart::new(
+                    split_sql_name(owned_by).1,
+                    Alter::Sequence,
+                    seq_schema.to_string(),
+                    item.definition.name(),
+                    [s.increment_by, s.min_value, s.max_value],
+                ));
             }
             Definition::Table(t) if t.schema == schema && t.name == table => {
                 for column in t.columns.iter().flatten() {
@@ -250,25 +276,25 @@ fn restarts(project: &Project, schema: &str, table: &str) -> Vec<Restart> {
                         continue;
                     }
                     let options = g.sequence_options.as_ref();
-                    restarts.push(Restart {
-                        column: column.name.clone(),
-                        alter: Alter::Identity,
-                        schema: schema.to_string(),
-                        name: options
-                            .and_then(|o| o.name.clone())
-                            .unwrap_or_else(|| {
+                    restarts.push(Restart::new(
+                        column.name.clone(),
+                        Alter::Identity,
+                        schema.to_string(),
+                        options.and_then(|o| o.name.clone()).unwrap_or_else(
+                            || {
                                 make_object_name(
                                     table,
                                     Some(&column.name),
                                     "seq",
                                 )
-                            }),
-                        min_value: min_value(
-                            options.and_then(|o| o.min_value),
-                            options.and_then(|o| o.increment_by),
+                            },
                         ),
-                        last_value: None,
-                    });
+                        [
+                            options.and_then(|o| o.increment_by),
+                            options.and_then(|o| o.min_value),
+                            options.and_then(|o| o.max_value),
+                        ],
+                    ));
                 }
             }
             _ => {}
@@ -306,11 +332,29 @@ mod tests {
         assert_eq!(data, "\\N");
     }
 
+    fn restart(options: [Option<i64>; 3]) -> Restart {
+        Restart::new(
+            "id".into(),
+            Alter::Identity,
+            "s".into(),
+            "t_id_seq".into(),
+            options,
+        )
+    }
+
     #[test]
-    fn min_value_defaults_to_the_direction_of_the_sequence() {
-        assert_eq!(min_value(None, None), 1);
-        assert_eq!(min_value(None, Some(10)), 1);
-        assert_eq!(min_value(None, Some(-1)), i64::MIN);
-        assert_eq!(min_value(Some(100), Some(-1)), 100);
+    fn next_value_follows_the_direction_of_the_sequence() {
+        let ascending = restart([None, None, None]);
+        assert_eq!(ascending.next_value(3), Some(4));
+        assert_eq!(ascending.next_value(-5), Some(1));
+        assert_eq!(ascending.next_value(i64::MAX), None);
+        let minimum = restart([Some(10), Some(100), None]);
+        assert_eq!(minimum.next_value(3), Some(100));
+        let descending = restart([Some(-1), None, None]);
+        assert_eq!(descending.next_value(-3), Some(-4));
+        assert_eq!(descending.next_value(5), Some(-1));
+        assert_eq!(descending.next_value(i64::MIN), None);
+        let maximum = restart([Some(-1), None, Some(-100)]);
+        assert_eq!(maximum.next_value(-3), Some(-100));
     }
 }
