@@ -167,9 +167,11 @@ Against a live database, deploy gives each default and bound that is
 different from the database to the server in the same session. It
 makes a temporary table with the default, or a temporary partition with
 the bound, and reads it with `pg_get_expr`, as `pg_dump` does. When the
-result is the value of the database, the value is not a change. When
-the server cannot make the temporary table, or with `--dump`, deploy
-compares the text.
+result is the value of the database, the value is not a change. Deploy
+sends a statement only when it parses as the temporary table that
+deploy makes, and a bound only when each value is a literal. When it
+does not send the value, when the server cannot make the temporary
+table, or with `--dump`, deploy compares the text.
 
 | Option | Description |
 | --- | --- |
