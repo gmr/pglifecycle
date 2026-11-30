@@ -235,12 +235,17 @@ pub(super) fn deparse(
     }
 }
 
-/// The one statement of `sql`, as the DDL parser models it
-fn parse_one(sql: &str) -> Option<Statement> {
-    let mut statements = crate::ddl::Parser::new()
+/// The statements of `sql`, as the DDL parser models them
+fn parse(sql: &str) -> Option<Vec<Statement>> {
+    crate::ddl::Parser::new()
         .ok()?
         .parse(&format!("{sql};"))
-        .ok()?;
+        .ok()
+}
+
+/// The one statement of `sql`, as the DDL parser models it
+fn parse_one(sql: &str) -> Option<Statement> {
+    let mut statements = parse(sql)?;
     if statements.len() != 1 {
         return None;
     }
@@ -302,13 +307,29 @@ fn parent_shape(
 }
 
 /// Whether `create` makes partition `n_p` of temporary table `n` with
-/// a bound of the same kind and size as the bound of `p`
+/// a bound of the same kind and size as the bound of `p`, and with no
+/// other clause. The parser splits `PARTITION OF` into a bare CREATE
+/// TABLE and an ATTACH PARTITION
 fn child_shape(create: &str, n: usize, p: &TablePartition) -> bool {
-    let Some(Statement::CreateTablePartition { parent, partition }) =
-        parse_one(create)
+    let statements = parse(create);
+    let Some(
+        [
+            Statement::CreateTable(table),
+            Statement::AttachPartition { parent, partition },
+        ],
+    ) = statements.as_deref()
     else {
         return false;
     };
+    if serde_json::to_value(&**table).ok()
+        != Some(json!({
+            "name": format!("pglifecycle_stored_{n}_p"),
+            "schema": "",
+            "owner": "",
+        }))
+    {
+        return false;
+    }
     let kind = |p: &TablePartition| {
         (
             p.default == Some(true),
@@ -317,14 +338,14 @@ fn child_shape(create: &str, n: usize, p: &TablePartition) -> bool {
             p.for_values_with.clone(),
         )
     };
-    parent
+    *parent
         == QualifiedName {
             schema: None,
             name: format!("pglifecycle_stored_{n}"),
         }
         && partition.name == format!("pglifecycle_stored_{n}_p")
         && partition.schema.is_empty()
-        && kind(&partition) == kind(p)
+        && kind(partition) == kind(p)
 }
 
 /// Whether each value of the bound of `p` is a literal. Build writes a
@@ -466,6 +487,8 @@ mod tests {
              pglifecycle_stored_0 FOR VALUES IN (1, nextval('s'))",
             "CREATE TEMP TABLE pglifecycle_stored_0_p PARTITION OF \
              other FOR VALUES IN (1)",
+            "CREATE TEMP TABLE pglifecycle_stored_0_p PARTITION OF \
+             pglifecycle_stored_0 FOR VALUES IN (1) WITH (fillfactor = 10)",
             "CREATE TEMP TABLE pglifecycle_stored_0 (c int)",
         ] {
             assert!(!child_shape(create, 0, &p), "{create}");
