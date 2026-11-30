@@ -1785,6 +1785,52 @@ fn builds_table_data() {
     );
 }
 
+/// Deviation 118: a CSV value with a tab and a newline keeps them as
+/// COPY escapes in the archive, so a restore gives the original value.
+/// A CSV file with only a header row and an empty CSV file give no
+/// entry.
+#[test]
+fn builds_escaped_and_empty_table_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = |name: &str| {
+        format!(
+            "name: {name}\nschema: test\nowner: postgres\ncolumns:\n\
+             - name: id\n  data_type: integer\n\
+             - name: value\n  data_type: text\n"
+        )
+    };
+    let files = [
+        ("project.yaml", "name: dml\n".to_string()),
+        ("schemata/test.yaml", "name: test\nowner: postgres\n".into()),
+        ("tables/test/escaped.yaml", table("escaped")),
+        ("tables/test/header_only.yaml", table("header_only")),
+        ("tables/test/no_header.yaml", table("no_header")),
+        ("dml/test/escaped.csv", "id,value\n1,\"a\tb\nc\"\n".into()),
+        ("dml/test/header_only.csv", "id,value\n".into()),
+        ("dml/test/no_header.csv", String::new()),
+    ];
+    for (file, text) in files {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let project = project::load(dir.path()).unwrap();
+    let path = dir.path().join("build.dump");
+    build::build(&project, &path).unwrap();
+    let dump = libpgdump::load(&path).unwrap();
+    let rows: Vec<&str> =
+        dump.table_data("test", "escaped").unwrap().collect();
+    assert_eq!(rows, ["1\ta\\tb\\nc"]);
+    let entry = |table| {
+        dump.lookup_entry(&libpgdump::ObjectType::TableData, "test", table)
+    };
+    assert!(
+        entry("header_only").is_none(),
+        "a header-only CSV gives data"
+    );
+    assert!(entry("no_header").is_none(), "an empty CSV gives data");
+}
+
 #[test]
 fn records_inventory_dependency_edges() {
     let dump = build_archive();

@@ -740,6 +740,8 @@ id,created_at,value
 - When a sequence of the project has `owned_by: <schema>.<table>.<column>`,
   the build restarts the sequence after the largest value of that
   column.
+- A file with no rows, an empty file or a file with only the header
+  line, adds no table data and does not restart a sequence.
 - A file for a table that the project does not have stops the build.
 - `deploy` does not compare or load table data, and `pull` does not
   write it.
