@@ -913,9 +913,11 @@ the rows of the query are not data of the project.
 The dump is not trusted, thus the query does not run. The server, not
 `pull`, checks that the query is one `SELECT`: a cursor for it must
 open (a cursor refuses a second statement or a statement that is not a
-query), and `pull` does not fetch from it. A view only analyzes the
-query. A statement timeout of 30 seconds applies. Use a server and a
-role that you trust with the text of the dump all the same.
+query), and `pull` does not fetch from it. To open the cursor, the
+server plans the query, and the planner can call an `IMMUTABLE`
+function that has constant arguments. A view only analyzes the query.
+A statement timeout of 30 seconds applies. Use a server and a role that
+you trust with the text of the dump all the same.
 
 Without `--resolve-create-as`, `pull` does not connect, and the entry
 goes to `remaining.yaml` with a warning. It also goes there when the

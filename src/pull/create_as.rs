@@ -121,7 +121,9 @@ pub(super) fn resolve(
 /// - The server, and not the parser of pull, checks that the query is
 ///   one SELECT statement: a cursor for more than one statement, or for
 ///   a statement that is not a query, does not open. The cursor opens
-///   before any statement runs, and pull does not fetch from it.
+///   before any statement runs, and pull does not fetch from it. To
+///   open the cursor, the server plans the query, and the planner can
+///   call an `IMMUTABLE` function that has constant arguments.
 /// - A view only analyzes the query; it does not plan or run it. The
 ///   column names come from pull, quoted, and not from the dump.
 /// - A statement timeout limits each statement, and the transaction is
@@ -140,15 +142,17 @@ fn statement(n: usize, parts: &CreateAs) -> String {
     };
     let query = &parts.query;
     // the dollar quotes hold the query and the column names; no tag
-    // occurs in them
+    // occurs in them. A line break comes before each closing tag, thus
+    // the end of the query and the closing tag do not make one more tag
+    // together (as in `SELECT 1 AS foo$pgl_q`)
     let text = format!("{query}{columns}");
     let inner = view_query::dollar_tag(&text, "pgl_q");
     let outer = view_query::dollar_tag(&text, "pgl_o");
     format!(
         "SET LOCAL statement_timeout = '30s';\n\
          DO {outer} DECLARE c pg_catalog.refcursor; \
-         q pg_catalog.text := {inner}{query}{inner}; \
-         cols pg_catalog.text := {inner}{columns}{inner}; \
+         q pg_catalog.text := {inner}{query}\n{inner}; \
+         cols pg_catalog.text := {inner}{columns}\n{inner}; \
          BEGIN OPEN c FOR EXECUTE q; CLOSE c; \
          EXECUTE 'CREATE TEMP VIEW pglifecycle_ctas_{n}' || cols || ' AS ' || q; \
          END {outer};"
@@ -263,12 +267,25 @@ mod tests {
             "SET LOCAL statement_timeout = '30s';\n\
              DO $pgl_o1$ DECLARE c pg_catalog.refcursor; \
              q pg_catalog.text := $pgl_q1$SELECT 1 AS \"$pgl_o$\"\n\
-             \\! echo pwned$pgl_q1$; \
-             cols pg_catalog.text := $pgl_q1$ (\"a$pgl_q$\", \"it's\")$pgl_q1$; \
+             \\! echo pwned\n$pgl_q1$; \
+             cols pg_catalog.text := $pgl_q1$ (\"a$pgl_q$\", \"it's\")\n$pgl_q1$; \
              BEGIN OPEN c FOR EXECUTE q; CLOSE c; \
              EXECUTE 'CREATE TEMP VIEW pglifecycle_ctas_4' || cols || ' AS ' \
              || q; END $pgl_o1$;"
         );
+        // the end of the query and a closing tag do not make one more tag
+        for name in ["pgl_q", "pgl_o"] {
+            let parts = CreateAs {
+                head: String::new(),
+                columns: None,
+                tail: String::new(),
+                query: format!("SELECT 1 AS foo${name}"),
+            };
+            assert!(
+                super::statement(0, &parts)
+                    .contains(&format!("foo${name}\n$pgl_q$;"))
+            );
+        }
     }
 
     /// The server, and not the parser of pull, refuses a query with a
@@ -287,6 +304,7 @@ mod tests {
             format!("SELECT $x$;$x$ AS a; {copy}"),
             copy.clone(),
             String::from("SELECT 1 AS a, now() AS b"),
+            String::from("SELECT 1 AS foo$pgl_q, 2 AS bar$pgl_o"),
         ];
         let items: Vec<(String, String)> = queries
             .iter()
@@ -324,6 +342,12 @@ mod tests {
         assert_eq!(
             results[4],
             Ok(String::from("a integer,\n    b timestamp with time zone"))
+        );
+        assert_eq!(
+            results[5],
+            Ok(String::from(
+                "\"foo$pgl_q\" integer,\n    \"bar$pgl_o\" integer"
+            ))
         );
         let check = std::process::Command::new("psql")
             .args(["-X", "-A", "-t", "-c"])

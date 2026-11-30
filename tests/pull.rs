@@ -543,6 +543,34 @@ fn pull_command(
     stderr
 }
 
+/// A USING clause in the DDL of a table entry that has no access
+/// method metadata keeps its access method; `heap` is the default
+#[test]
+fn table_access_method_comes_from_a_using_clause() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    fixture_archive(&archive);
+    let mut dump = libpgdump::load(&archive).expect("load archive");
+    for (tag, method) in [("am_x", "am_x"), ("am_heap", "heap")] {
+        common::add(
+            &mut dump,
+            libpgdump::ObjectType::Table,
+            "test",
+            tag,
+            &format!("CREATE TABLE test.{tag} (id integer) USING {method};"),
+        );
+    }
+    dump.save(&archive).expect("save archive");
+    let dest = dir.path().join("project");
+    pull_command(&archive, &dest, false);
+    let table =
+        std::fs::read_to_string(dest.join("tables/test/am_x.yaml")).unwrap();
+    assert!(table.contains("access_method: am_x"), "{table}");
+    let table = std::fs::read_to_string(dest.join("tables/test/am_heap.yaml"))
+        .unwrap();
+    assert!(!table.contains("access_method"), "{table}");
+}
+
 /// Without --resolve-create-as, pull does not connect, even when the
 /// environment names a server, and cannot tell the column types of a
 /// CREATE TABLE AS: the entry, its comment and its index go to

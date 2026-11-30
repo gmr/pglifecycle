@@ -1224,7 +1224,12 @@ impl Assembly {
             }
             Statement::CreateTable(mut table) => {
                 table.owner = owner;
-                table.access_method = table_access_method(entry);
+                // a USING clause in the DDL overrides the default
+                // access method that pg_restore sets from the entry
+                table.access_method = match table.access_method.take() {
+                    Some(method) => Some(method).filter(|m| m != "heap"),
+                    None => table_access_method(entry),
+                };
                 self.table_index.insert(
                     (table.schema.clone(), table.name.clone()),
                     self.tables.len(),
