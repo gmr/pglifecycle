@@ -2024,7 +2024,7 @@ impl Builder {
             d.columns.as_deref(),
         )?;
         for index in d.indexes.as_deref().unwrap_or_default() {
-            self.dump_index(index, item, &d.schema, &d.owner, None)?;
+            self.dump_index(index, item, &d.schema, &d.owner, Vec::new())?;
         }
         Ok(())
     }
@@ -2759,14 +2759,26 @@ impl Builder {
             }
             // FULL and NOTHING follow the CREATE, as pg_dump writes
             // them; USING INDEX has to wait for its index
+            let in_create = |index: &str| {
+                d.indexes.iter().flatten().all(|i| i.name != index)
+            };
             if let Some(sql) = render_replica_identity(
                 d.replica_identity.as_ref(),
                 &self.item_name(item),
-                |index| d.indexes.iter().flatten().all(|i| i.name != index),
+                in_create,
             ) {
                 let last = create.len() - 1;
                 create[last].push(';');
                 create.push(sql);
+            }
+            // CLUSTER ON a key constraint, which the CREATE makes,
+            // follows it; CLUSTER ON an index waits for the index
+            if let Some(index) =
+                d.cluster_on.as_deref().filter(|i| in_create(i))
+            {
+                let last = create.len() - 1;
+                create[last].push(';');
+                create.push(render_cluster_on(&self.item_name(item), index));
             }
             let drop =
                 vec!["DROP TABLE IF EXISTS".into(), self.item_name(item)];
@@ -2810,19 +2822,24 @@ impl Builder {
             }
         }
         for index in d.indexes.as_deref().unwrap_or_default() {
-            let replica = match &d.replica_identity {
-                Some(ReplicaIdentity::Index { index: name })
-                    if *name == index.name =>
-                {
-                    render_replica_identity(
-                        d.replica_identity.as_ref(),
-                        &self.item_name(item),
-                        |_| true,
-                    )
-                }
-                _ => None,
-            };
-            self.dump_index(index, item, &d.schema, &d.owner, replica)?;
+            let mut then = Vec::new();
+            if let Some(ReplicaIdentity::Index { index: name }) =
+                &d.replica_identity
+                && *name == index.name
+            {
+                then.extend(render_replica_identity(
+                    d.replica_identity.as_ref(),
+                    &self.item_name(item),
+                    |_| true,
+                ));
+            }
+            if d.cluster_on.as_ref() == Some(&index.name) {
+                then.push(render_cluster_on(
+                    &self.item_name(item),
+                    &index.name,
+                ));
+            }
+            self.dump_index(index, item, &d.schema, &d.owner, then)?;
         }
         // the entry that creates each constraint outside CREATE TABLE,
         // which its comment has to follow
@@ -3157,7 +3174,7 @@ impl Builder {
         parent: &Item,
         schema: &str,
         owner: &str,
-        then: Option<String>,
+        then: Vec<String>,
     ) -> Result<(), String> {
         // index names cannot be schema-qualified in CREATE INDEX; the
         // index lives in its relation's schema (deviation 10 — Python
@@ -3165,7 +3182,7 @@ impl Builder {
         let qualified =
             format!("{}.{}", quote_ident(schema), quote_ident(&index.name));
         let mut create = render_index(index, &self.item_name(parent));
-        if let Some(then) = then {
+        for then in then {
             let last = create.len() - 1;
             create[last].push(';');
             create.push(then);
@@ -4641,6 +4658,12 @@ pub(crate) fn render_replica_identity(
     ))
 }
 
+/// `ALTER TABLE ... CLUSTER ON index`, as pg_dump writes it (without
+/// ONLY: the mark is on the one table's index and does not recurse)
+pub(crate) fn render_cluster_on(table_name: &str, index: &str) -> String {
+    format!("ALTER TABLE {table_name} CLUSTER ON {}", quote_ident(index))
+}
+
 /// The statements that set row-level security from its default
 /// (disabled, not forced), shared by build and deploy; `table_name`
 /// is the quoted, qualified table. No ONLY on ENABLE, matching pg_dump.
@@ -5413,6 +5436,7 @@ mod tests {
                 rules: None,
                 row_level_security: None,
                 replica_identity: None,
+                cluster_on: None,
                 policies: None,
                 partition: None,
                 partitions: None,
@@ -5896,6 +5920,7 @@ mod tests {
             rules: None,
             row_level_security: None,
             replica_identity: None,
+            cluster_on: None,
             policies: None,
             partition: None,
             partitions: None,
@@ -6725,6 +6750,42 @@ mod tests {
             table_defn(&item, libpgdump::ObjectType::Table, "widgets"),
             "CREATE TABLE test.widgets ( id bigint NOT NULL, PRIMARY KEY \
              (id) USING INDEX TABLESPACE fastdisk );\n"
+        );
+    }
+
+    #[test]
+    fn renders_cluster_on_after_the_index_it_names() {
+        let mut table = base_table("widgets");
+        table.columns = Some(vec![column("id", "bigint", true)]);
+        table.primary_key =
+            Some(ConstraintColumns::Columns(vec!["id".into()]));
+        table.indexes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "widgets_id",
+                "columns": [{"name": "id"}],
+            }))
+            .unwrap(),
+        ]);
+        // a key constraint's index is made by the CREATE TABLE
+        table.cluster_on = Some("widgets_pkey".into());
+        let item = table_item(1, table.clone());
+        assert_eq!(
+            table_defn(&item, libpgdump::ObjectType::Table, "widgets"),
+            "CREATE TABLE test.widgets ( id bigint NOT NULL, PRIMARY KEY \
+             (id) ); ALTER TABLE test.widgets CLUSTER ON widgets_pkey;\n"
+        );
+        // an index's own entry makes it, as pg_dump writes it
+        table.cluster_on = Some("widgets_id".into());
+        let item = table_item(1, table);
+        assert!(
+            !table_defn(&item, libpgdump::ObjectType::Table, "widgets")
+                .contains("CLUSTER")
+        );
+        assert!(
+            table_defn(&item, libpgdump::ObjectType::Index, "widgets_id")
+                .ends_with(
+                    "; ALTER TABLE test.widgets CLUSTER ON widgets_id;\n"
+                )
         );
     }
 

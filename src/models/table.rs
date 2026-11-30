@@ -145,6 +145,11 @@ pub struct Table {
     /// deleted row. Absent is DEFAULT, the primary key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replica_identity: Option<ReplicaIdentity>,
+    /// The index, or primary key or unique constraint, that CLUSTER
+    /// uses when it is given no index (ALTER TABLE ... CLUSTER ON).
+    /// Absent means no index is marked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_on: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<Policy>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1044,6 +1049,7 @@ impl Table {
             || self.row_level_security.is_some()
             || self.policies.is_some()
             || self.replica_identity.is_some()
+            || self.cluster_on.is_some()
             || self.partition.is_some()
             || self.partitions.is_some()
             || self.storage_parameters.is_some()

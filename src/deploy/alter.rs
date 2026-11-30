@@ -748,6 +748,16 @@ fn table_in(repo: &Table, db: &Table, groups: &IndexGroups) -> Resolution {
         });
         alters.push(Alter::new(format!("{sql};\n")));
     }
+    // after the indexes and the key constraints, which CLUSTER ON
+    // names. A rebuilt index or key loses its mark, so the mark is set
+    // again although both sides name the same index.
+    if repo.cluster_on != db.cluster_on || cluster_index_rebuilt(repo, db) {
+        let sql = match &repo.cluster_on {
+            Some(index) => build::render_cluster_on(&name, index),
+            None => format!("ALTER TABLE {name} SET WITHOUT CLUSTER"),
+        };
+        alters.push(Alter::new(format!("{sql};\n")));
+    }
     constraint_comments(&name, repo, db, &mut alters);
     row_security(&name, repo, db, &mut alters);
     policies(&name, repo, db, &mut alters);
@@ -842,6 +852,27 @@ fn identity_index_rebuilt(repo: &Table, db: &Table) -> bool {
             .cloned()
     };
     matches!((find(repo), find(db)), (Some(r), Some(d)) if r != d)
+}
+
+/// True when deploy drops and makes again the index, primary key or
+/// unique constraint that the repo's `cluster_on` names: [`indexes`]
+/// rebuilds a changed index, the dependents of a function drop one
+/// from the database side, and [`key_drops`] drops a changed key.
+/// PostgreSQL clears the CLUSTER mark when it drops the index.
+fn cluster_index_rebuilt(repo: &Table, db: &Table) -> bool {
+    let Some(index) = &repo.cluster_on else {
+        return false;
+    };
+    let find = |table: &Table| {
+        table
+            .indexes
+            .iter()
+            .flatten()
+            .find(|i| &i.name == index)
+            .cloned()
+    };
+    matches!((find(repo), find(db)), (Some(r), d) if d.as_ref() != Some(&r))
+        || dropped_keys(repo, db).contains(index)
 }
 
 /// Rule reconciliation for a table or view. A changed rule is
@@ -6144,6 +6175,44 @@ mod tests {
         );
         // an unchanged identity index is left alone
         assert!(sql(&statements(table(&repo, &repo))).is_empty());
+    }
+
+    #[test]
+    fn cluster_on_is_altered_in_place() {
+        let on = |index: &str| {
+            let mut table = base_table();
+            table["primary_key"] = serde_json::json!(["id"]);
+            table["cluster_on"] = serde_json::json!(index);
+            parse_table(table)
+        };
+        let mut none = base_table();
+        none["primary_key"] = serde_json::json!(["id"]);
+        let none = parse_table(none);
+        assert_eq!(
+            sql(&statements(table(&on("users_pkey"), &none))),
+            vec!["ALTER TABLE test.users CLUSTER ON users_pkey;\n"]
+        );
+        assert_eq!(
+            sql(&statements(table(&none, &on("users_pkey")))),
+            vec!["ALTER TABLE test.users SET WITHOUT CLUSTER;\n"]
+        );
+        assert!(
+            sql(&statements(table(&on("users_pkey"), &on("users_pkey"))))
+                .is_empty()
+        );
+        // a changed key is dropped and added again, which clears the
+        // mark, so the mark is set again
+        let mut changed = base_table();
+        changed["primary_key"] = serde_json::json!(["id", "email"]);
+        changed["cluster_on"] = serde_json::json!("users_pkey");
+        let rendered =
+            sql(&statements(table(&parse_table(changed), &on("users_pkey"))))
+                .join("");
+        assert!(
+            rendered
+                .ends_with("ALTER TABLE test.users CLUSTER ON users_pkey;\n"),
+            "{rendered}"
+        );
     }
 
     /// A CHECK expression with no outer parentheses, which PostgreSQL

@@ -686,6 +686,12 @@ ALTER TABLE test.replica_nothing REPLICA IDENTITY NOTHING;
 CREATE TABLE test.replica_index (id INTEGER NOT NULL);
 CREATE UNIQUE INDEX replica_index_id ON test.replica_index (id);
 ALTER TABLE test.replica_index REPLICA IDENTITY USING INDEX replica_index_id;
+-- CLUSTER ON a primary key and on an index that is also the replica
+-- identity. pg_dump writes each in the entry of the constraint or the
+-- index that it names.
+CREATE TABLE test.cluster_pkey (id INTEGER PRIMARY KEY);
+ALTER TABLE test.cluster_pkey CLUSTER ON cluster_pkey_pkey;
+ALTER TABLE test.replica_index CLUSTER ON replica_index_id;
 
 -- Column names that need quoting, in each place a column name can be:
 -- PostgreSQL folds a name that is not quoted to lowercase, so build

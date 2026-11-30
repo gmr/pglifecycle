@@ -1663,6 +1663,15 @@ impl Assembly {
                     }
                 }
             }
+            Statement::ClusterOn { table, index } => {
+                match self.find_table(&table) {
+                    Some(table) => table.cluster_on = index,
+                    None => {
+                        log::warn!("CLUSTER ON of unknown table {table}");
+                        self.push_remaining(entry);
+                    }
+                }
+            }
             Statement::RowSecurity {
                 table,
                 enabled,
@@ -4453,6 +4462,7 @@ mod tests {
             rules: None,
             row_level_security: None,
             replica_identity: None,
+            cluster_on: None,
             policies: None,
             partition: None,
             partitions: None,
@@ -4879,6 +4889,45 @@ mod tests {
         let partitions = table("events").partitions.as_ref().unwrap();
         assert_eq!(partitions[0].name, "events_2024");
         assert_eq!(partitions[0].attached, Some(true));
+    }
+
+    #[test]
+    fn cluster_on_folds_into_its_table() {
+        // pg_dump writes CLUSTER ON in the entry of the index or
+        // constraint it names; before it was modeled the whole entry,
+        // and the primary key with it, went to remaining.yaml
+        for (desc, tag, defn, index) in [
+            (
+                OT::Constraint,
+                "t t_pkey",
+                "ALTER TABLE ONLY test.t\n    ADD CONSTRAINT t_pkey \
+                 PRIMARY KEY (id);\n\n\
+                 ALTER TABLE test.t CLUSTER ON t_pkey;",
+                "t_pkey",
+            ),
+            (
+                OT::Index,
+                "t_ts",
+                "CREATE INDEX t_ts ON test.t USING btree (ts);\n\n\
+                 ALTER TABLE test.t CLUSTER ON t_ts;",
+                "t_ts",
+            ),
+        ] {
+            let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+            add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+            add(
+                &mut dump,
+                OT::Table,
+                "test",
+                "t",
+                "CREATE TABLE test.t (id bigint NOT NULL, ts timestamp);",
+            );
+            add(&mut dump, desc, "test", tag, defn);
+            let mut assembly = Assembly::default();
+            assembly.ingest(&dump).unwrap();
+            assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+            assert_eq!(assembly.tables[0].cluster_on.as_deref(), Some(index));
+        }
     }
 
     #[test]

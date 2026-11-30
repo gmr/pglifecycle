@@ -412,7 +412,8 @@ does not have it, a generated column calls the function, a trigger
 or an index (also one of a table or materialized view that deploy
 drops) has a statement after its `CREATE` that the project does not
 keep (`ALTER TABLE ... DISABLE TRIGGER` or `ENABLE REPLICA
-TRIGGER`, `CLUSTER ON`, an index column's `SET STATISTICS`), or it is
+TRIGGER`, `CLUSTER ON` of a materialized view's index, an index
+column's `SET STATISTICS`), or it is
 of another type, such as an operator class, a table column of a type
 or domain that deploy drops, an inheritance child or a partition with
 `attached` of a table that deploy drops, a trigger of a view that
