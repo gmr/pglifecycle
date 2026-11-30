@@ -706,7 +706,15 @@ pub(crate) fn without_role_passwords(sql: &str) -> Option<String> {
     for elem in root.find_all("AlterOptRoleElem").iter().rev() {
         if elem.has("kw_password") {
             let start = out[..elem.start_byte()].trim_end().len();
-            out.replace_range(start..elem.end_byte(), "");
+            let end = elem.end_byte();
+            // keep one space when a token follows with no space
+            // between, as in `PASSWORD 'x'VALID UNTIL`
+            let next = out[end..].chars().next();
+            let gap = match next {
+                Some(c) if !c.is_whitespace() && c != ';' => " ",
+                _ => "",
+            };
+            out.replace_range(start..end, gap);
         }
     }
     Some(out)
@@ -757,6 +765,25 @@ mod unquote_tests {
         assert_eq!(unquote_role("public"), "PUBLIC");
         assert_eq!(unquote_role("app_user"), "app_user");
         assert_eq!(unquote_role("\"MyRole\""), "MyRole");
+    }
+}
+
+#[cfg(test)]
+mod role_password_tests {
+    use super::without_role_passwords;
+
+    #[test]
+    fn password_removal_keeps_next_token_separate() {
+        let sql = "CREATE ROLE r PASSWORD 'md5abc'VALID UNTIL '2030-01-01';";
+        let out = without_role_passwords(sql).unwrap();
+        assert_eq!(out, "CREATE ROLE r VALID UNTIL '2030-01-01';");
+        assert!(!out.contains("md5"));
+        // the output is valid SQL
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_postgres::LANGUAGE.into())
+            .unwrap();
+        assert!(!parser.parse(&out, None).unwrap().root_node().has_error());
     }
 }
 
