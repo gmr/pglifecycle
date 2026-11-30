@@ -154,6 +154,7 @@ pub fn pull(args: &cli::Pull) -> Result<(), String> {
         &args.connection,
         &ddl,
         roles,
+        args.no_roles,
         args.style,
         args.resolve_create_as,
     )?;
@@ -275,7 +276,8 @@ fn source_label(args: &cli::Pull) -> String {
 ///
 /// `roles` controls cluster role/user extraction via pg_dumpall:
 /// `None` skips it; `Some(include_passwords)` extracts roles, including
-/// password hashes only when `true`. With `resolve_create_as`, the
+/// password hashes only when `true`. With `no_roles`, the role entries
+/// of the archive are ignored too. With `resolve_create_as`, the
 /// server of `conn` describes each CREATE TABLE AS of a dump file (see
 /// [`create_as`]).
 pub fn snapshot(
@@ -283,6 +285,7 @@ pub fn snapshot(
     conn: &cli::Connection,
     ddl: &pgdump::DumpDdl,
     roles: Option<bool>,
+    no_roles: bool,
     style: libpgfmt::style::Style,
     resolve_create_as: bool,
 ) -> Result<(Assembly, libpgdump::Dump), String> {
@@ -318,7 +321,10 @@ pub fn snapshot(
     if let Source::File(_) = source {
         create_as::resolve(&mut dump, conn, resolve_create_as);
     }
-    let mut assembly = Assembly::default();
+    let mut assembly = Assembly {
+        no_roles,
+        ..Assembly::default()
+    };
     assembly.ingest(&dump)?;
     if let Some(include_passwords) = roles {
         // role extraction is best-effort: a locked-down cluster (e.g.
@@ -716,6 +722,9 @@ pub struct Assembly {
     /// From the globals dump of pg_dumpall, as the roles
     pub tablespaces: Vec<models::Tablespace>,
     pub roles: BTreeMap<String, RoleState>,
+    /// `--no-roles`: ingest ignores the role entries of the archive
+    /// and the role memberships of its ACL entries
+    pub no_roles: bool,
     /// The comment of the database (`COMMENT ON DATABASE`)
     pub comment: Option<String>,
     /// The security labels of the database (`SECURITY LABEL ON
@@ -971,6 +980,7 @@ impl Assembly {
                 | OT::StdStrings
                 | OT::TableData => {}
                 OT::Extension => self.extensions.push(extension(entry)),
+                OT::Role | OT::User | OT::Group if self.no_roles => {}
                 desc if MODELED_DESCS.contains(desc) => {
                     let Some(defn) = &entry.defn else { continue };
                     let label = format!(
@@ -1888,6 +1898,7 @@ impl Assembly {
                 }
             }
             Statement::Acl(acl) => self.apply_acl(&acl),
+            Statement::RoleMembership { .. } if self.no_roles => {}
             Statement::RoleMembership { .. }
             | Statement::CreateRole(_)
             | Statement::AlterRole(_)
@@ -5923,6 +5934,39 @@ mod tests {
         let grants = &assembly.roles["u"].grants.roles;
         assert_eq!(grants.len(), 1);
         assert_eq!(grants[0].role(), "g");
+    }
+
+    /// With --no-roles, pull ignores the USER, ROLE and GROUP entries
+    /// of an archive and the role memberships of its ACL entries: it
+    /// writes no role and does not keep them in remaining.yaml
+    #[test]
+    fn no_roles_skips_archive_role_entries() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::User, "", "app", "CREATE USER app;");
+        add(&mut dump, OT::Group, "", "staff", "CREATE GROUP staff;");
+        add(
+            &mut dump,
+            OT::Role,
+            "",
+            "ro",
+            "CREATE ROLE ro WITH NOLOGIN;",
+        );
+        add(
+            &mut dump,
+            OT::Role,
+            "",
+            "app",
+            "ALTER ROLE app SET statement_timeout TO $$30s$$;",
+        );
+        add(&mut dump, OT::Acl, "", "staff", "GRANT staff TO app;");
+        let mut assembly = Assembly {
+            no_roles: true,
+            ..Assembly::default()
+        };
+        assembly.ingest(&dump).unwrap();
+
+        assert!(assembly.roles.is_empty(), "{:?}", assembly.roles);
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
     }
 
     /// role.yml has no valid_until, so a NOLOGIN role that sets it

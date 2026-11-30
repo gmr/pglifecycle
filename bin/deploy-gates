@@ -165,9 +165,10 @@ echo "==> Gate 2: convergence (mutate, deploy --apply, re-deploy is empty)"
 # NOT NULL there outright
 # row-security drift: turned off and unforced, one policy dropped, one
 # edited, one database-only, and a changed policy comment
-# replica identity reset and changed, an exclusion constraint's comment
-# changed, and another one dropped; column storage, compression,
-# statistics target and options changed; constraint comments changed
+# replica identity reset and changed, the key of an identity changed,
+# an exclusion constraint's comment changed, and another one dropped;
+# column storage, compression, statistics target and options changed;
+# constraint comments changed
 # and cleared, and a commented check replaced by a different one, whose
 # comment deploy has to set again after re-adding it; rules
 # re-enabled, dropped, commented and replaced, on a table and a view;
@@ -196,6 +197,9 @@ COMMENT ON POLICY tenant_notes_own ON test.tenant_notes IS 'drift';
 ALTER TABLE test.sealed_notes DISABLE ROW LEVEL SECURITY;
 ALTER TABLE test.replica_full REPLICA IDENTITY DEFAULT;
 ALTER TABLE test.replica_index REPLICA IDENTITY FULL;
+ALTER TABLE test.replica_key DROP CONSTRAINT replica_key_pkey;
+ALTER TABLE test.replica_key ADD PRIMARY KEY (id) INCLUDE (other);
+ALTER TABLE test.replica_key REPLICA IDENTITY USING INDEX replica_key_pkey;
 COMMENT ON CONSTRAINT room_bookings_no_overlap ON test.room_bookings
     IS 'drift';
 ALTER TABLE test.handles DROP CONSTRAINT handles_unique_lower;

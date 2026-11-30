@@ -70,6 +70,7 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         &args.connection,
         &ddl,
         None,
+        false,
         libpgfmt::style::Style::PgDump,
         args.resolve_create_as,
     )?;

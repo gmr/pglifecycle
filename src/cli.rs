@@ -230,8 +230,9 @@ pub struct Pull {
 
     /// Do not extract cluster roles, users and tablespaces
     /// (pg_dumpall). They are extracted by default when connecting to
-    /// a live database; they are always skipped with --dump (no live
-    /// connection)
+    /// a live database; pg_dumpall is always skipped with --dump (no
+    /// live connection). Also ignore the ROLE, USER and GROUP entries
+    /// of the archive
     #[arg(long)]
     pub no_roles: bool,
 

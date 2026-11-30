@@ -436,11 +436,19 @@
 //!      script ran the next statement as data. The COPY statement
 //!      quotes each column name. A sequence gets a SEQUENCE SET entry
 //!      only when the column it is owned by has a value: the Python
-//!      restarted it at 1 for an empty file. An identity column also
+//!      restarted it at 1 for an empty file. A file with no rows (an
+//!      empty file or only a header) adds no TABLE DATA entry, where
+//!      the Python added an empty COPY. An identity column also
 //!      restarts its sequence, which the Python did not, so a later
 //!      insert does not repeat a loaded value. The restart is not
 //!      less than the minimum of the sequence. The data is added by
 //!      `build`, not `assemble`, so `deploy` does not see it.
+//! 137. A trigger's `condition` renders inside parentheses when no
+//!      pair encloses all of it, as the grammar requires. The Python
+//!      rendered it as written, and pull keeps the expression inside
+//!      `WHEN (...)`, so `WHEN (new.a = 1) AND (new.b IS NULL)` came
+//!      back as `WHEN (new.a = 1) AND ...`, which does not parse. No
+//!      test-project trigger has a condition.
 
 pub(crate) mod acls;
 mod calls;
@@ -972,7 +980,7 @@ impl Builder {
                         .flatten()
                         .filter_map(|f| self.dump_id_map.get(f).copied()),
                 );
-                if default.contains("nextval(")
+                if calls_nextval(&default)
                     && let Some(key) = nextval_target(&default)
                     && let Some(&seq_id) = sequence_ids.get(&key)
                 {
@@ -4284,7 +4292,13 @@ pub(crate) fn render_default(value: &Value) -> String {
 /// unrestorable cycle.
 fn sequence_backed_default(column: &Column) -> Option<&str> {
     let default = column.default.as_ref()?.as_str()?;
-    default.contains("nextval(").then_some(default)
+    calls_nextval(default).then_some(default)
+}
+
+/// Whether `default` calls `nextval`, in any case: a 1.x project
+/// writes `NEXTVAL(...)`
+fn calls_nextval(default: &str) -> bool {
+    default.to_ascii_lowercase().contains("nextval(")
 }
 
 /// Whether CREATE TABLE leaves out the default of `column`, because a
@@ -4782,9 +4796,15 @@ pub(crate) fn render_trigger(
         create.push("FOR EACH".into());
         create.push(for_each.clone());
     }
+    // the grammar needs parentheses around the condition; a condition
+    // that has no pair around all of it gets one (deviation 137)
     if let Some(condition) = &trigger.condition {
         create.push("WHEN".into());
-        create.push(condition.clone());
+        if crate::utils::strip_outer_parens(condition) == condition.trim() {
+            create.push(format!("({})", condition.trim()));
+        } else {
+            create.push(condition.clone());
+        }
     }
     create.push("EXECUTE".into());
     create.push("FUNCTION".into());
@@ -5898,6 +5918,33 @@ mod tests {
             "CREATE CONSTRAINT TRIGGER emit AFTER INSERT ON test.t \
              FOR EACH ROW EXECUTE FUNCTION \
              test.emit('audit', 'true', '42', '1.5')"
+        );
+    }
+
+    /// The grammar needs parentheses around a WHEN condition. Pull
+    /// keeps the expression inside them, so `WHEN (a) AND (b)` comes
+    /// back as `(a) AND (b)`, which no outer pair encloses.
+    #[test]
+    fn renders_trigger_condition_in_parentheses() {
+        let render = |condition: &str| {
+            let mut trigger = constraint_trigger(false);
+            trigger.condition = Some(condition.into());
+            render_trigger(&trigger, "test.t").0.join(" ")
+        };
+        assert!(
+            render("(new.a = 1) AND (new.b IS NULL)").contains(
+                "ROW WHEN ((new.a = 1) AND (new.b IS NULL)) EXECUTE"
+            )
+        );
+        assert!(
+            render("new.a IS DISTINCT FROM old.a")
+                .contains("ROW WHEN (new.a IS DISTINCT FROM old.a) EXECUTE")
+        );
+        // a condition already in parentheses, as pull reads it from
+        // pg_dump, renders as before
+        assert!(
+            render("(new.a <> old.a)")
+                .contains("ROW WHEN (new.a <> old.a) EXECUTE")
         );
     }
 
@@ -7133,12 +7180,22 @@ mod tests {
 
     #[test]
     fn splits_sequence_backed_default_into_separate_entry() {
+        assert_splits_sequence_default(
+            "nextval('test.widgets_id_seq'::regclass)",
+        );
+        // a 1.x project writes the function in capitals
+        assert_splits_sequence_default("NEXTVAL('test.widgets_id_seq')");
+    }
+
+    /// CREATE TABLE leaves out `default`, and a DEFAULT entry that
+    /// depends on the sequence carries it
+    fn assert_splits_sequence_default(default: &str) {
         use std::path::PathBuf;
 
         use crate::models::Sequence;
 
         let mut col = column("id", "integer", true);
-        col.default = Some(json!("nextval('test.widgets_id_seq'::regclass)"));
+        col.default = Some(json!(default));
         let mut table = base_table("widgets");
         table.columns = Some(vec![col]);
         let seq = Sequence {
@@ -7190,10 +7247,10 @@ mod tests {
             .expect("a DEFAULT entry");
         let defn = default_entry.defn.clone().unwrap();
         assert!(
-            defn.contains(
+            defn.contains(&format!(
                 "ALTER TABLE ONLY test.widgets ALTER COLUMN id \
-                 SET DEFAULT nextval('test.widgets_id_seq'::regclass)"
-            ),
+                 SET DEFAULT {default}"
+            )),
             "unexpected DEFAULT defn: {defn}"
         );
         let seq_dump_id = entries

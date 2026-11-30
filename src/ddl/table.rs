@@ -525,7 +525,8 @@ fn direction(node: &Node) -> Option<String> {
 }
 
 /// ALTER TABLE ... ADD CONSTRAINT, OWNER TO and the other modeled
-/// commands, one statement per command (other forms → Unsupported)
+/// commands, one statement per command (any other command makes the
+/// whole entry Unsupported)
 pub(crate) fn alter_table(
     node: &Node,
     src: &str,
@@ -541,6 +542,9 @@ pub(crate) fn alter_table(
         .ok_or_else(|| String::from("ALTER TABLE without a relation"))?;
     let table = qualified_name(&table, src)?;
     let mut statements = Vec::new();
+    // one unknown command sends the whole entry to remaining.yaml, so
+    // a known command next to it cannot hide it
+    let mut unknown = false;
     for cmd in node.find_all("alter_table_cmd") {
         // ADD GENERATED ... AS IDENTITY carries kw_add too, so it has to
         // be recognised before the ADD CONSTRAINT arm, which skips any
@@ -618,6 +622,7 @@ pub(crate) fn alter_table(
             });
         } else if cmd.has("kw_add") {
             let Some(constraint) = cmd.find("TableConstraint") else {
+                unknown = true;
                 continue;
             };
             let (name, parsed) = table_constraint(&constraint, src)?;
@@ -648,6 +653,8 @@ pub(crate) fn alter_table(
                 column,
                 default: Value::String(expr.text(src).to_string()),
             });
+        } else {
+            unknown = true;
         }
     }
     // ATTACH PARTITION lives in a `partition_cmd` child (sibling of the
@@ -681,11 +688,11 @@ pub(crate) fn alter_table(
             },
         });
     }
-    if statements.is_empty() {
-        statements.push(Statement::Unsupported(format!(
+    if unknown || statements.is_empty() {
+        return Ok(vec![Statement::Unsupported(format!(
             "ALTER TABLE {table}: {}",
             crate::ddl::truncate(node.text(src), 80)
-        )));
+        ))]);
     }
     Ok(statements)
 }
@@ -2649,5 +2656,20 @@ mod tests {
             ),
             "{statements:?}"
         );
+    }
+
+    #[test]
+    fn unknown_command_in_combined_alter_table_is_unsupported() {
+        // a known command must not hide an unknown one: the whole entry
+        // goes to remaining.yaml
+        for sql in [
+            "ALTER TABLE s.t CLUSTER ON t_idx, SET (fillfactor=70);",
+            "ALTER TABLE s.t OWNER TO bob, ADD COLUMN c int;",
+        ] {
+            assert!(
+                matches!(parse_one(sql), Statement::Unsupported(_)),
+                "{sql}"
+            );
+        }
     }
 }

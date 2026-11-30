@@ -183,7 +183,7 @@ fn create_temp_view(
 }
 
 /// Whether `create` is one SQL statement and no more
-pub(crate) fn one_statement(create: &str) -> bool {
+fn one_statement(create: &str) -> bool {
     crate::ddl::Parser::new()
         .and_then(|mut parser| parser.parse(&format!("{create};")))
         .is_ok_and(|statements| statements.len() == 1)
@@ -217,17 +217,40 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
     script
 }
 
-/// A DO statement that runs `create`. psql reads the script and acts
-/// on a `\` command or a `:name` variable that is not in quotes. Thus
-/// `create`, with the query and the column names, is only in a dollar
-/// quote, and psql does not read it. The tag of each dollar quote does
-/// not occur in `create`; the two tags are different
+/// A DO statement that runs the CREATE TEMP VIEW statement `create`.
+/// psql reads the script and acts on a `\` command or a `:name`
+/// variable that is not in quotes. Thus `create`, with the query and
+/// the column names, is only in a dollar quote, and psql does not read
+/// it. The tag of each dollar quote does not occur in `create`; the two
+/// tags are different.
+///
+/// `EXECUTE` runs each statement of a text, thus the server first
+/// checks that `create` is one statement. A cursor does not open for
+/// a CREATE VIEW, and the error is "cannot open CREATE VIEW query as
+/// cursor" for one statement, but "cannot open multi-query plan as
+/// cursor" for more. The server gives these errors after it parses
+/// and analyzes the text, before it plans or runs a statement. The
+/// error for `create` must be the error for a known CREATE VIEW, else
+/// the DO statement stops with that error. A view only analyzes the
+/// query; the server does not plan or run it
 pub(crate) fn execute(create: &str) -> String {
     let inner = dollar_tag(create, "pgl_q");
     let outer = dollar_tag(create, "pgl_o");
     // `create` ends with a line break, thus the end of the query and
     // the closing tag do not make one more tag together
-    format!("DO {outer} BEGIN EXECUTE {inner}{create}{inner}; END {outer};")
+    format!(
+        "DO {outer} DECLARE c pg_catalog.refcursor; \
+         one pg_catalog.text; got pg_catalog.text; \
+         q pg_catalog.text := {inner}{create}{inner}; BEGIN \
+         BEGIN OPEN c FOR EXECUTE 'CREATE TEMP VIEW pglifecycle_one AS \
+         SELECT 1'; EXCEPTION WHEN invalid_cursor_definition THEN \
+         one := SQLERRM; END; \
+         BEGIN OPEN c FOR EXECUTE q; EXCEPTION WHEN \
+         invalid_cursor_definition THEN got := SQLERRM; END; \
+         IF got IS DISTINCT FROM one THEN \
+         RAISE EXCEPTION USING MESSAGE = got; END IF; \
+         EXECUTE q; END {outer};"
+    )
 }
 
 /// The first of `$name$`, `$name1$`, `$name2$`, ... that does not occur
@@ -405,9 +428,11 @@ mod tests {
         assert!(script.contains(
             "\\warn pglifecycle_deparse 0\n\
              SAVEPOINT pglifecycle_deparse;\n\
-             DO $pgl_o$ BEGIN EXECUTE $pgl_q$\
+             DO $pgl_o$ DECLARE c pg_catalog.refcursor; \
+             one pg_catalog.text; got pg_catalog.text; \
+             q pg_catalog.text := $pgl_q$\
              CREATE TEMP VIEW pglifecycle_deparse_0 AS SELECT 1\n\
-             $pgl_q$; END $pgl_o$;\n"
+             $pgl_q$; BEGIN "
         ));
         assert!(script.ends_with(
             "ROLLBACK TO SAVEPOINT pglifecycle_deparse;\nROLLBACK;\n"
@@ -424,18 +449,13 @@ mod tests {
                      , :foo, :'foo', '$pgl_q$', '$pgl_q1$' -- $pgl_q";
         let create = create_temp_view(0, false, None, query);
         let script = execute(&create);
-        assert_eq!(
-            script,
-            format!(
-                "DO $pgl_o1$ BEGIN EXECUTE $pgl_q2${create}$pgl_q2$; END $pgl_o1$;"
-            )
-        );
+        assert!(script.starts_with("DO $pgl_o1$ "), "{script}");
+        assert!(script.ends_with(" END $pgl_o1$;"), "{script}");
         for tag in ["$pgl_o1$", "$pgl_q2$"] {
             assert!(!query.contains(tag), "{tag}");
             assert_eq!(script.matches(tag).count(), 2, "{tag}");
         }
-        let body = &script["DO $pgl_o1$ BEGIN EXECUTE $pgl_q2$".len()
-            ..script.len() - "$pgl_q2$; END $pgl_o1$;".len()];
+        let body = script.split("$pgl_q2$").nth(1).unwrap();
         assert_eq!(body, create);
         for text in ["\\! echo pwned", ":foo", ":'foo'", "$pgl_q$"] {
             assert_eq!(script.matches(text).count(), 1, "{text}");

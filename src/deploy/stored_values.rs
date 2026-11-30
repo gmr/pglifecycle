@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::diff::canonical_casts;
-use super::view_query::{execute, run_each};
+use super::view_query::{dollar_tag, run_each};
 use crate::build::{render_partition_column, render_partition_for_values};
 use crate::cli;
 use crate::ddl::{QualifiedName, Statement};
@@ -40,6 +40,21 @@ use crate::models::{
 use crate::project::Project;
 use crate::pull::Assembly;
 use crate::utils::quote_ident;
+
+/// A DO statement that runs `sql`. psql reads the script and acts on a
+/// `\` command or a `:name` variable that is not in quotes. Thus `sql`
+/// is only in a dollar quote, and psql does not read it. The tag of
+/// each dollar quote does not occur in `sql`; the two tags are
+/// different. [`super::view_query::execute`] runs only a CREATE VIEW,
+/// thus this module has its own DO statement; the shape checks below
+/// make sure that `sql` is only the statements that deploy makes
+fn execute(sql: &str) -> String {
+    let inner = dollar_tag(sql, "pgl_q");
+    let outer = dollar_tag(sql, "pgl_o");
+    // `sql` ends with a line break, thus the end of the text and the
+    // closing tag do not make one more tag together
+    format!("DO {outer} BEGIN EXECUTE {inner}{sql}{inner}; END {outer};")
+}
 
 /// A project value that the server deparses
 enum Pending<'a> {
