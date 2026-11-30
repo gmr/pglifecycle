@@ -263,8 +263,11 @@ pub(crate) fn expand(
 /// Widen each project sequence of `widths` that is narrower than the
 /// type of its serial column, thus nextval() can give each value of the
 /// column. A MAXVALUE that is the maximum of the old type becomes the
-/// maximum of the new type, as ALTER SEQUENCE ... AS does.
+/// maximum of the new type, as ALTER SEQUENCE ... AS does. An ascending
+/// sequence keeps no MAXVALUE, because its default is that maximum. A
+/// descending sequence keeps the maximum, because its default is -1.
 fn widen(project: &mut Project, widths: &BTreeMap<(String, String), &str>) {
+    let max = |width: u8| i64::MAX >> (64 - 8 * u32::from(width));
     for item in &mut project.inventory {
         let Definition::Sequence(sequence) = &mut item.definition else {
             continue;
@@ -274,11 +277,13 @@ fn widen(project: &mut Project, widths: &BTreeMap<(String, String), &str>) {
             continue;
         };
         let old = sequence_width(sequence.data_type.as_deref());
-        if old >= sequence_width(Some(data_type)) {
+        let new = sequence_width(Some(data_type));
+        if old >= new {
             continue;
         }
-        if sequence.max_value == Some(i64::MAX >> (64 - 8 * u32::from(old))) {
-            sequence.max_value = None;
+        if sequence.max_value == Some(max(old)) {
+            sequence.max_value =
+                (sequence.increment_by.unwrap_or(1) < 0).then(|| max(new));
         }
         // pg_dump writes no AS for bigint
         sequence.data_type =
@@ -739,5 +744,36 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    /// A descending sequence that widens keeps the maximum of the new
+    /// type. Without MAXVALUE, a later deploy writes NO MAXVALUE, which
+    /// is -1 for a descending sequence and is less than its MINVALUE.
+    #[test]
+    fn descending_sequence_widens_with_an_explicit_maximum() {
+        let mut assembly = database();
+        assembly.tables[0].columns.as_mut().unwrap()[0].data_type =
+            String::from("smallint");
+        assembly.sequences[0].data_type = Some(String::from("smallint"));
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "id", "data_type": "serial"}],
+            })],
+            vec![serde_json::json!({
+                "name": "t_id_seq1", "schema": "test", "owner": "o",
+                "data_type": "smallint", "increment_by": -1,
+                "min_value": 1, "max_value": 32767, "start_with": 32767,
+                "owned_by": "test.t.id",
+            })],
+        );
+        expand(&mut project, &assembly);
+        let Definition::Sequence(sequence) = &project.inventory[1].definition
+        else {
+            unreachable!()
+        };
+        assert_eq!(sequence.data_type.as_deref(), Some("integer"));
+        assert_eq!(sequence.min_value, Some(1));
+        assert_eq!(sequence.max_value, Some(i64::from(i32::MAX)));
     }
 }
