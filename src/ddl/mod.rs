@@ -493,6 +493,7 @@ fn dispatch(node: &Node, src: &str) -> Result<Vec<Statement>, String> {
         "RevokeStmt" => Ok(vec![acl::grant(node, src, true)?]),
         "GrantRoleStmt" => Ok(vec![acl::grant_role(node, src, false)?]),
         "RevokeRoleStmt" => Ok(vec![acl::grant_role(node, src, true)?]),
+        "AlterGroupStmt" => Ok(vec![acl::alter_group(node, src)]),
         "CreateRoleStmt" | "CreateUserStmt" | "CreateGroupStmt"
         | "AlterRoleStmt" => Ok(vec![acl::role(node, src)?]),
         // A 1.x build writes DROP ROLE / USER / GROUP IF EXISTS before

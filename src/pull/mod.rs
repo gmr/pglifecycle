@@ -5453,6 +5453,23 @@ mod tests {
         assert!(render(&["--include-password-hashes"]).contains("md5abc"));
     }
 
+    /// An ALTER GROUP ... ADD USER entry of a 1.x archive gives the
+    /// membership of the user in the group, as GRANT group TO user does
+    #[test]
+    fn archive_alter_group_is_a_membership() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Group, "", "g", "CREATE GROUP g;");
+        add(&mut dump, OT::User, "", "u", "CREATE USER u;");
+        add(&mut dump, OT::Group, "", "g", "ALTER GROUP g ADD USER u;");
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let grants = &assembly.roles["u"].grants.roles;
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].role(), "g");
+    }
+
     /// role.yml has no valid_until, so a NOLOGIN role that sets it
     /// keeps its statement in remaining.yaml. Without
     /// --include-password-hashes, no file of the project holds a
