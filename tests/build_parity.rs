@@ -2752,3 +2752,43 @@ fn renders_the_replication_option() {
         assert!(defns.contains(&expected), "{expected:?} in {defns:?}");
     }
 }
+
+/// Deviation 138: a routine body that holds `$$` renders inside the
+/// `$c1$` dollar quote. The Python always used `$$`, so the quote ended
+/// early and the body did not parse.
+#[test]
+fn quotes_a_routine_body_that_holds_dollar_quotes() {
+    let body = "BEGIN\n  RETURN $$subscribed$$;\nEND;";
+    let inventory = vec![Item {
+        id: 0,
+        desc: ObjectType::Function,
+        definition: Definition::Function(
+            serde_json::from_value(serde_json::json!({
+                "name": "quoted", "schema": "test", "owner": "postgres",
+                "returns": "text", "language": "plpgsql",
+                "definition": body,
+            }))
+            .unwrap(),
+        ),
+        dependencies: BTreeSet::new(),
+    }];
+    let project = project::Project {
+        name: "dollar_quote".into(),
+        superuser: "postgres".into(),
+        default_schema: "public".into(),
+        path: std::path::PathBuf::new(),
+        settings: Default::default(),
+        inventory,
+    };
+    let dump = build::assemble(&project).unwrap().dump;
+    let defn = dump
+        .entries()
+        .iter()
+        .find(|e| e.desc.as_str() == "FUNCTION")
+        .and_then(|e| e.defn.as_deref())
+        .unwrap();
+    assert!(
+        defn.ends_with(&format!(" AS $c1$\n{body}\n$c1$;\n")),
+        "unexpected CREATE: {defn}"
+    );
+}
