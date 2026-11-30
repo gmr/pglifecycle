@@ -897,6 +897,22 @@ warning for the cases where an incomplete project is what you want.
 database it cannot model are named in a warning and left untouched,
 since they cannot be represented in the plan.
 
+A `--dump` file that a person or another tool made can have a
+`CREATE TABLE ... AS <query>` entry; `pg_dump` writes each table as a
+plain `CREATE TABLE`. The column types of the table come from the
+query, so only a server can tell them. When the connection options or
+the libpq environment (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`,
+`PGSERVICE`) name a server, `pull` makes a temporary table of the query
+with no data on that server, in a transaction that it rolls back, and
+models the entry as a plain table with these columns. Its comments and
+indexes then attach to it as usual. The project has the structure of
+the table only: the rows of the query are not data of the project.
+Without a server, or when the server cannot run the query (for example,
+the query uses a table that is only in the dump), the entry goes to
+`remaining.yaml` with a warning. Then give the options of a server, or
+change the entry to a `CREATE TABLE`. `deploy --dump` reads the dump in
+the same way.
+
 `--save-remaining` is accepted and ignored; `remaining.yaml` is now
 always written when there is anything to put in it. It holds the only
 copy of those entries, so the `--ignore` file cannot hold it back.

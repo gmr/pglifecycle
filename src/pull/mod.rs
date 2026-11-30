@@ -6,6 +6,7 @@
 //! module into models and child entries (indexes, constraints,
 //! triggers, comments, ACLs, OWNED BY) are merged into their owners.
 
+mod create_as;
 mod update;
 mod writer;
 
@@ -301,12 +302,15 @@ pub fn snapshot(
     };
     log::info!("Loading dump from {}", dump_path.display());
     let task = progress::spinner("Loading dump");
-    let dump = libpgdump::load(&dump_path)
+    let mut dump = libpgdump::load(&dump_path)
         .map_err(|e| load_error(&dump_path, &e, &source))
         .and_then(|dump| check_session(&dump, &source).map(|()| dump))
         .map_err(|e| source.load_failure(&e))?;
     task.finish();
     drop(temp_dump);
+    if let Source::File(_) = source {
+        create_as::resolve(&mut dump, conn);
+    }
     let mut assembly = Assembly::default();
     assembly.ingest(&dump)?;
     if let Some(include_passwords) = roles {

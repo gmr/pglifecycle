@@ -490,3 +490,120 @@ fn pull_refuses_a_dump_with_standard_strings_off() {
     );
     assert!(!dest.exists(), "pull must not write a project");
 }
+
+/// The fixture archive with a CREATE TABLE AS, its comment and its
+/// index, as a person can write them in a dump
+fn archive_with_create_table_as(path: &std::path::Path) {
+    fixture_archive(path);
+    let mut dump = libpgdump::load(path).expect("load archive");
+    for (desc, tag, defn) in [
+        (
+            libpgdump::ObjectType::Table,
+            "t",
+            "CREATE TABLE test.t AS SELECT now() AS ts, 1 AS n;",
+        ),
+        (
+            libpgdump::ObjectType::Comment,
+            "TABLE t",
+            "COMMENT ON TABLE test.t IS 'A snapshot';",
+        ),
+        (
+            libpgdump::ObjectType::Index,
+            "t_ts",
+            "CREATE INDEX t_ts ON test.t USING btree (ts);",
+        ),
+        (
+            libpgdump::ObjectType::Table,
+            "u",
+            "CREATE TABLE test.u AS SELECT * FROM test.missing;",
+        ),
+    ] {
+        common::add(&mut dump, desc, "test", tag, defn);
+    }
+    dump.save(path).expect("save archive");
+}
+
+/// Run pull of `archive` into `dest` with --allow-unsupported, with or
+/// without the libpq variables that name a server; give stderr
+fn pull_command(
+    archive: &std::path::Path,
+    dest: &std::path::Path,
+    server: bool,
+) -> String {
+    let mut command =
+        std::process::Command::new(env!("CARGO_BIN_EXE_pglifecycle"));
+    command.args(["pull", "--allow-unsupported", "--dump"]);
+    command.arg(archive).arg(dest);
+    if !server {
+        for name in
+            ["PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE"]
+        {
+            command.env_remove(name);
+        }
+    }
+    let output = command.output().expect("run pglifecycle");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "pull failed: {stderr}");
+    stderr
+}
+
+/// Without a server, pull cannot tell the column types of a CREATE
+/// TABLE AS: the entry, its comment and its index go to remaining.yaml,
+/// and the warning tells what to do
+#[test]
+fn create_table_as_without_a_server_stays_in_remaining() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    archive_with_create_table_as(&archive);
+    let dest = dir.path().join("project");
+    let stderr = pull_command(&archive, &dest, false);
+    assert!(
+        stderr.contains(
+            "Cannot model TABLE test.t: a CREATE TABLE AS needs a server"
+        ) && stderr.contains("change the entry to a CREATE TABLE"),
+        "{stderr}"
+    );
+    let remaining =
+        std::fs::read_to_string(dest.join("remaining.yaml")).unwrap();
+    assert!(remaining.contains("CREATE TABLE test.t AS"), "{remaining}");
+    assert!(!dest.join("tables/test/t.yaml").exists());
+}
+
+/// With a server, pull models a CREATE TABLE AS as a plain table with
+/// the column types of the query, and its comment and its index attach
+/// to it. A query that the server cannot run stays in remaining.yaml.
+/// Needs PostgreSQL in PGHOST/PGPORT/PGUSER; bin/deploy-gates
+/// runs it
+#[test]
+#[ignore = "needs a PostgreSQL server; bin/deploy-gates runs it"]
+fn create_table_as_resolves_on_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    archive_with_create_table_as(&archive);
+    let dest = dir.path().join("project");
+    let stderr = pull_command(&archive, &dest, true);
+    assert!(!stderr.contains("Cannot model TABLE test.t"), "{stderr}");
+    // the server cannot run the query of test.u: it stays in
+    // remaining.yaml
+    assert!(
+        stderr.contains(
+            "Cannot model TABLE test.u: the server cannot run the query of \
+             the CREATE TABLE AS (relation \"test.missing\" does not exist)"
+        ),
+        "{stderr}"
+    );
+    let table =
+        std::fs::read_to_string(dest.join("tables/test/t.yaml")).unwrap();
+    for text in [
+        "comment: A snapshot",
+        "name: ts\n  data_type: timestamp with time zone",
+        "name: n\n  data_type: integer",
+        "name: t_ts",
+    ] {
+        assert!(table.contains(text), "{text} not in:\n{table}");
+    }
+    let remaining =
+        std::fs::read_to_string(dest.join("remaining.yaml")).unwrap();
+    assert!(!remaining.contains("test.t"), "{remaining}");
+    assert!(remaining.contains("CREATE TABLE test.u AS"), "{remaining}");
+}

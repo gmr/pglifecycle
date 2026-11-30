@@ -16,7 +16,7 @@ mod diff;
 mod privileges;
 pub(crate) mod routine_body;
 mod serial;
-mod view_query;
+pub(crate) mod view_query;
 
 pub(crate) use serial::integer_type as serial_integer_type;
 
