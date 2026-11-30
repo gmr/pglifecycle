@@ -1536,7 +1536,7 @@ pub(crate) fn split_sql_name(value: &str) -> (String, String) {
 /// The `schema.table` part of a `schema.table.column` reference, as a
 /// sequence's `owned_by` states it: the text before the last dot that
 /// is not in quotes
-fn column_table(value: &str) -> &str {
+pub(crate) fn column_table(value: &str) -> &str {
     let mut quoted = false;
     let mut end = 0;
     for (i, c) in value.char_indices() {
@@ -1789,7 +1789,7 @@ fn strip_nulls(value: Value) -> Value {
     }
 }
 
-fn sorted_dir(path: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn sorted_dir(path: &Path) -> Result<Vec<PathBuf>, String> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -1806,7 +1806,7 @@ fn file_stem(path: &Path) -> String {
         .to_string()
 }
 
-fn dir_name(path: &Path) -> String {
+pub(crate) fn dir_name(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()

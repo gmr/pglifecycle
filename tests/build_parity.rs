@@ -1475,6 +1475,9 @@ fn matches_python_build_output() {
                 // deviation 14: Python rendered foreign keys inline in
                 // CREATE TABLE, so it emitted no FK CONSTRAINT entries
                 && key.0 != "FK CONSTRAINT"
+                // deviation 118: the fixture has no entries for the
+                // table data in dml/; asserted in builds_table_data
+                && key.0 != "TABLE DATA"
                 && !CORRECTED
                     .iter()
                     .any(|(d, n, t, _)| &entry_key(d, n, t) == key)
@@ -1620,8 +1623,9 @@ fn matches_python_build_output() {
 
     // 60 Python entries + 4 recovered text search comments + 14 new
     // column comments (2 of deviation 104) + 1 ACL + 1 FK CONSTRAINT
-    // (deviation 14) - 1 create: false role
-    assert_eq!(dump.entries().len(), 79);
+    // (deviation 14) + 1 TABLE DATA (deviation 118) - 1 create: false
+    // role
+    assert_eq!(dump.entries().len(), 80);
 }
 
 /// The deviations that no test-project object shows, asserted on a
@@ -1744,6 +1748,27 @@ fn corrects_objects_outside_the_test_project() {
     );
 }
 
+/// The CSV file in test-project/dml becomes the TABLE DATA entry of
+/// its table, with the rows in COPY text format (deviation 118)
+#[test]
+fn builds_table_data() {
+    let dump = build_archive();
+    let entry = dump
+        .lookup_entry(&libpgdump::ObjectType::TableData, "test", "empty_table")
+        .expect("missing TABLE DATA entry");
+    assert_eq!(
+        entry.copy_stmt.as_deref(),
+        Some(
+            "COPY test.empty_table (id, created_at, last_modified_at, \
+             value) FROM stdin;\n"
+        )
+    );
+    let rows: Vec<&str> =
+        dump.table_data("test", "empty_table").unwrap().collect();
+    assert_eq!(rows[0], "1\t2019-11-11 11:11:11Z\t\\N\tfoo");
+    assert_eq!(rows.len(), 3);
+}
+
 #[test]
 fn records_inventory_dependency_edges() {
     let dump = build_archive();
@@ -1819,6 +1844,7 @@ fn records_inventory_dependency_edges() {
             "MATERIALIZED VIEW:user_addresses -> \
              TABLE:addresses, TABLE:users",
             "SERVER:localhost -> EXTENSION:postgres_fdw",
+            "TABLE DATA:empty_table -> TABLE:empty_table",
             "TABLE:addresses -> TYPE:address_type",
             "TABLE:users -> DOMAIN:bcp47_locale, DOMAIN:email_address, \
              TYPE:user_state",

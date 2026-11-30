@@ -428,9 +428,19 @@
 //!      `REPLICATION` or `NOREPLICATION`. The Python did not render
 //!      it, so a pulled replication role restored as `NOREPLICATION`.
 //!      The test-project user `fwd_user` now renders `NOREPLICATION`.
+//! 118. Table data from `dml/` (see [`dml`]) escapes a tab, a newline
+//!      and a carriage return in a value. Its COPY statement ends with
+//!      a newline and its data with the `\.` end-of-data marker, as
+//!      pg_dump writes them. The Python wrote the characters raw,
+//!      which split the value, and no marker, so a restore to a
+//!      script ran the next statement as data. A sequence gets a SEQUENCE SET
+//!      entry only when the column it is owned by has a value: the
+//!      Python restarted it at 1 for an empty file. The data is added
+//!      by `build`, not `assemble`, so `deploy` does not see it.
 
 pub(crate) mod acls;
 mod calls;
+mod dml;
 
 pub(crate) use calls::called_functions;
 
@@ -453,7 +463,8 @@ use crate::utils::{
 };
 
 pub fn build(project: &Project, destination: &Path) -> Result<(), String> {
-    let output = assemble(project)?;
+    let mut output = assemble(project)?;
+    dml::add_table_data(&mut output.dump, project)?;
     let task = progress::spinner("Saving archive");
     output
         .dump

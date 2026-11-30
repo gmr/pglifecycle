@@ -718,3 +718,24 @@ all_sequences: true
 
 - `create: false` defines a role without creating it — used for
   built-in pseudo-roles like `PUBLIC`.
+
+## Table data
+
+`build` loads the rows of a table from `dml/<schema>/<table>.csv`.
+The first line of the file names the columns, and each other line is
+one row. The archive restores the rows after it creates the table.
+
+```text
+id,created_at,value
+1,2019-11-11 11:11:11Z,foo
+2,2019-11-11 11:11:12Z,\N
+```
+
+- A value goes to `COPY` as it is, so `\N` is NULL and a backslash
+  starts a `COPY` escape. Write a literal backslash as `\\`.
+- When a sequence of the project has `owned_by: <schema>.<table>.<column>`,
+  the build restarts the sequence after the largest value of that
+  column.
+- A file for a table that the project does not have stops the build.
+- `deploy` does not compare or load table data, and `pull` does not
+  write it.
