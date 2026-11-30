@@ -413,3 +413,72 @@ fn security_labels_are_managed_only_when_given() {
         "in:\n{script}"
     );
 }
+
+/// A 1.x archive gives a function ACL entry the tag of its function,
+/// and it depends only on its grantee roles, not on the function.
+/// Deploy finds the function by the schema and tag of the entry, thus
+/// the privileges are the same and the plan is empty
+#[test]
+fn function_acl_without_a_dependency_on_its_function_matches() {
+    use libpgdump::ObjectType as OT;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("v1.dump");
+    let mut dump = libpgdump::new("v1", "UTF8", "18.0").unwrap();
+    let mut add = |desc, namespace: &str, tag: &str, defn: &str, deps| {
+        dump.add_entry(
+            desc,
+            Some(namespace),
+            Some(tag),
+            Some("postgres"),
+            Some(defn),
+            None,
+            None,
+            deps,
+        )
+        .expect("add_entry failed")
+    };
+    // the stand-in for the grantee role entry of the ACL entry
+    let other = add(
+        OT::Encoding,
+        "",
+        "ENCODING",
+        "SET client_encoding = 'UTF8';",
+        &[],
+    );
+    add(
+        OT::StdStrings,
+        "",
+        "STDSTRINGS",
+        "SET standard_conforming_strings = 'on';",
+        &[],
+    );
+    add(OT::Schema, "", "s", "CREATE SCHEMA s;", &[]);
+    add(
+        OT::Function,
+        "s",
+        "f()",
+        "CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS $$ \
+         SELECT 1 $$;",
+        &[],
+    );
+    add(
+        OT::Acl,
+        "s",
+        "f()",
+        "REVOKE ALL ON FUNCTION s.f() FROM PUBLIC;\n\
+         GRANT ALL ON FUNCTION s.f() TO app;",
+        &[other],
+    );
+    dump.save(&archive).expect("failed to save archive");
+    let project = dir.path().join("project");
+    pull_project(&archive, &project);
+
+    let script = deploy_script(&project, &archive, &[]);
+
+    for verb in ["GRANT", "REVOKE"] {
+        assert!(
+            !script.contains(&format!("\n{verb} ")),
+            "unexpected {verb} statement in:\n{script}"
+        );
+    }
+}
