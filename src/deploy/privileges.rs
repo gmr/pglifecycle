@@ -526,16 +526,23 @@ pub(crate) fn plan(
         let item = entry
             .dependencies
             .iter()
-            .find_map(|dep| snapshot_items.get(dep).copied())
-            .or_else(|| {
-                let tag = entry.tag.as_deref()?;
-                routines.get(&(entry.namespace.as_deref(), tag)).copied()
-            });
-        let Some((target, side)) =
+            .find_map(|dep| snapshot_items.get(dep).copied());
+        let Some((mut target, side)) =
             side(&mut parser, entry, item, &mut skipped)
         else {
             continue;
         };
+        // only a routine ACL finds its item by the tag, as a table can
+        // have the same tag as a routine
+        let item = item.or_else(|| {
+            let Target::Name(Kind::Function, _) = target else {
+                return None;
+            };
+            let tag = entry.tag.as_deref()?;
+            let id = *routines.get(&(entry.namespace.as_deref(), tag))?;
+            target = Target::Item(id);
+            Some(id)
+        });
         // pg_dump writes no entry for a function of an extension, thus
         // its ACL entry has no item, and it depends on no entry. As in
         // build, the item is the only extension of its schema
