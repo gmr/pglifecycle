@@ -1041,8 +1041,16 @@ impl Assembly {
         if attaches.is_empty() {
             return;
         }
-        for (parent, partition) in &attaches {
-            self.inherit_partition_columns(parent, partition);
+        // again until no child changes: a child can come before the
+        // parent that it gets its columns from
+        loop {
+            let done = self.inherited_columns.len();
+            for (parent, partition) in &attaches {
+                self.inherit_partition_columns(parent, partition);
+            }
+            if self.inherited_columns.len() == done {
+                break;
+            }
         }
         let mut removed = std::collections::HashSet::new();
         let mut folds = Vec::with_capacity(attaches.len());
@@ -1096,7 +1104,9 @@ impl Assembly {
     /// the columns it changes (`col WITH OPTIONS ...`), with no type;
     /// those options apply to the inherited column. Nothing happens to
     /// a child that has typed columns of its own (pg_dump's CREATE
-    /// TABLE and ATTACH form), or when the parent is not ingested yet.
+    /// TABLE and ATTACH form), or when the parent does not have all
+    /// its columns yet (not ingested, or a `PARTITION OF` child that
+    /// did not get its columns).
     fn inherit_partition_columns(
         &mut self,
         parent: &QualifiedName,
@@ -1109,6 +1119,9 @@ impl Assembly {
         let Some(inherited) = self
             .find_table(parent)
             .and_then(|p| p.columns.as_deref())
+            .filter(|c| {
+                !c.is_empty() && c.iter().all(|c| !c.data_type.is_empty())
+            })
             .map(partition_columns)
         else {
             return;
@@ -1140,7 +1153,7 @@ impl Assembly {
     /// Whether `child`, a partition, has properties of its own (see
     /// [`models::Table::has_own_partition_properties`]). A column that
     /// a `PARTITION OF` child got from its parent without change is
-    /// not one of them.
+    /// not one of them; a column that the child changed is one.
     fn has_own_properties(
         &self,
         child: &models::Table,
@@ -1149,10 +1162,18 @@ impl Assembly {
         let Some(inherited) = self.inherited_columns.get(key) else {
             return child.has_own_partition_properties();
         };
-        let mut own = child.clone();
-        if let Some(columns) = own.columns.as_mut() {
-            columns.retain(|c| !inherited.contains(c));
+        if child
+            .columns
+            .iter()
+            .flatten()
+            .any(|c| !inherited.contains(c))
+        {
+            return true;
         }
+        let own = models::Table {
+            columns: None,
+            ..child.clone()
+        };
         own.has_own_partition_properties()
     }
 
@@ -3306,11 +3327,17 @@ fn cancel_revokes(statements: Vec<Statement>) -> Vec<Statement> {
 /// The columns that CREATE TABLE ... PARTITION OF makes in a partition
 /// from its parent: the name, type, NOT NULL, collation, default,
 /// generation expression, storage and compression. The other column
-/// properties stay with the parent.
+/// properties stay with the parent. An identity stays with the parent
+/// too: the partition uses the parent's sequence, and a partition that
+/// declares the identity again makes a second sequence (or, with a
+/// sequence name, makes the same sequence two times).
 fn partition_columns(parent: &[models::Column]) -> Vec<models::Column> {
     parent
         .iter()
         .map(|c| models::Column {
+            generated: c.generated.clone().filter(|g| {
+                g.sequence_behavior.is_none() && g.sequence.is_none()
+            }),
             not_null_constraint: None,
             check_constraint: None,
             statistics: None,
@@ -5014,6 +5041,88 @@ mod tests {
                 (text("note"), text("text"), None, Some(text("A note"))),
             ]
         );
+    }
+
+    #[test]
+    fn partition_of_children_before_their_parents() {
+        // a leaf that comes before its parent, a PARTITION OF child
+        // too, gets all the columns; the identity stays on the root,
+        // because the partitions use its sequence
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "l",
+            "CREATE TABLE test.l PARTITION OF test.m \
+             FOR VALUES IN (1) WITH (fillfactor=90);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "m",
+            "CREATE TABLE test.m PARTITION OF test.p \
+             FOR VALUES IN (1) PARTITION BY LIST (id);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "p",
+            "CREATE TABLE test.p (id integer GENERATED ALWAYS AS \
+             IDENTITY (SEQUENCE NAME test.p_seq) NOT NULL, note text) \
+             PARTITION BY LIST (id);",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let root = assembly.tables.iter().find(|t| t.name == "p").unwrap();
+        assert!(root.columns.as_ref().unwrap()[0].generated.is_some());
+        let leaf = assembly.tables.iter().find(|t| t.name == "l").unwrap();
+        let columns: Vec<_> = leaf
+            .columns
+            .iter()
+            .flatten()
+            .map(|c| (c.name.as_str(), c.data_type.as_str(), &c.generated))
+            .collect();
+        assert_eq!(
+            columns,
+            [("id", "integer", &None), ("note", "text", &None)]
+        );
+    }
+
+    #[test]
+    fn keeps_partition_of_children_with_column_security_labels() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "p",
+            "CREATE TABLE test.p (id integer) PARTITION BY LIST (id);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "d",
+            "CREATE TABLE test.d PARTITION OF test.p FOR VALUES IN (1);",
+        );
+        add(
+            &mut dump,
+            OT::SecurityLabel,
+            "test",
+            "COLUMN d.id",
+            "SECURITY LABEL FOR dummy ON COLUMN test.d.id IS 'x';",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let child = assembly.tables.iter().find(|t| t.name == "d").unwrap();
+        assert!(child.columns.as_ref().unwrap()[0].security_labels.is_some());
     }
 
     #[test]
