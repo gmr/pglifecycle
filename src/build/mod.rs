@@ -3132,6 +3132,9 @@ impl Builder {
     ///
     /// The separate entry also keeps the constraint name, which the
     /// inline form dropped.
+    ///
+    /// No ONLY on a partitioned table, matching pg_dump: PostgreSQL
+    /// refuses ONLY for a foreign key on a partitioned table.
     fn dump_foreign_key(
         &mut self,
         fk: &crate::models::ForeignKey,
@@ -3140,12 +3143,17 @@ impl Builder {
     ) -> Result<i32, String> {
         let qualified = self.item_name(parent);
         let name = quote_ident(&fk.name);
+        let only = if table.partition.is_some() {
+            ""
+        } else {
+            "ONLY "
+        };
         let create = vec![format!(
-            "ALTER TABLE ONLY {qualified} ADD CONSTRAINT {name} {}",
+            "ALTER TABLE {only}{qualified} ADD CONSTRAINT {name} {}",
             render_foreign_key(fk)
         )];
         let drop = vec![format!(
-            "ALTER TABLE ONLY {qualified} DROP CONSTRAINT IF EXISTS {name}"
+            "ALTER TABLE {only}{qualified} DROP CONSTRAINT IF EXISTS {name}"
         )];
         let parent_dump_id = self.dump_id_map[&parent.id];
         let dump_id = self.add_entry(
@@ -5675,6 +5683,47 @@ mod tests {
             "ALTER TABLE ONLY test.files ADD CONSTRAINT files_folder \
              FOREIGN KEY (tenant, folder) REFERENCES test.folders (tenant, \
              id) ON DELETE SET NULL (folder);\n"
+        );
+    }
+
+    /// PostgreSQL refuses ONLY for a foreign key on a partitioned
+    /// table, so its entry has no ONLY, as pg_dump writes it
+    #[test]
+    fn renders_partitioned_foreign_key_without_only() {
+        let mut table = base_table("events");
+        table.partition = Some(crate::models::TablePartitionBehavior {
+            partition_type: "LIST".into(),
+            columns: vec![crate::models::TablePartitionColumn::Name(
+                "org_id".into(),
+            )],
+        });
+        table.foreign_keys = Some(vec![crate::models::ForeignKey {
+            name: "events_org".into(),
+            columns: vec!["org_id".into()],
+            references: crate::models::ForeignKeyReference {
+                name: "test.orgs".into(),
+                columns: vec!["id".into()],
+                period: None,
+            },
+            match_type: None,
+            on_delete: None,
+            on_delete_columns: None,
+            on_update: None,
+            deferrable: None,
+            initially_deferred: None,
+            period: None,
+            enforced: None,
+            not_valid: None,
+        }]);
+        let item = table_item(1, table);
+        assert_eq!(
+            table_defn(
+                &item,
+                libpgdump::ObjectType::FkConstraint,
+                "events events_org"
+            ),
+            "ALTER TABLE test.events ADD CONSTRAINT events_org FOREIGN KEY \
+             (org_id) REFERENCES test.orgs (id);\n"
         );
     }
 
