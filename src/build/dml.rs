@@ -232,13 +232,17 @@ impl Restart {
     }
 
     /// The value after `last_value` in the direction of the sequence,
-    /// not before the start of its range
+    /// not before the start of its range. A value past the end of its
+    /// range gives `None`: the sequence is exhausted.
     fn next_value(&self, last_value: i64) -> Option<i64> {
-        if self.descending {
-            Some(last_value.checked_sub(1)?.min(self.max_value))
+        let value = if self.descending {
+            last_value.checked_sub(1)?.min(self.max_value)
         } else {
-            Some(last_value.checked_add(1)?.max(self.min_value))
-        }
+            last_value.checked_add(1)?.max(self.min_value)
+        };
+        (self.min_value..=self.max_value)
+            .contains(&value)
+            .then_some(value)
     }
 }
 
@@ -361,5 +365,15 @@ mod tests {
         assert_eq!(descending.next_value(i64::MIN), None);
         let maximum = restart([Some(-1), None, Some(-100)]);
         assert_eq!(maximum.next_value(-3), Some(-100));
+    }
+
+    #[test]
+    fn next_value_is_none_when_the_sequence_is_exhausted() {
+        let ascending = restart([None, None, Some(3)]);
+        assert_eq!(ascending.next_value(2), Some(3));
+        assert_eq!(ascending.next_value(3), None);
+        let descending = restart([Some(-1), Some(-3), None]);
+        assert_eq!(descending.next_value(-2), Some(-3));
+        assert_eq!(descending.next_value(-3), None);
     }
 }
