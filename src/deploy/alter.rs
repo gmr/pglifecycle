@@ -750,13 +750,23 @@ fn table_in(repo: &Table, db: &Table, groups: &IndexGroups) -> Resolution {
     }
     // after the indexes and the key constraints, which CLUSTER ON
     // names. A rebuilt index or key loses its mark, so the mark is set
-    // again although both sides name the same index.
-    if repo.cluster_on != db.cluster_on || cluster_index_rebuilt(repo, db) {
+    // again although both sides name the same index. The mark on a key
+    // whose add is gated is gated with it: without the add, the key
+    // does not exist.
+    if repo.cluster_on != db.cluster_on
+        || cluster_index_rebuilt(repo, db, groups)
+    {
         let sql = match &repo.cluster_on {
             Some(index) => build::render_cluster_on(&name, index),
             None => format!("ALTER TABLE {name} SET WITHOUT CLUSTER"),
         };
-        alters.push(Alter::new(format!("{sql};\n")));
+        alters.push(Alter {
+            destructive: repo
+                .cluster_on
+                .as_ref()
+                .is_some_and(|index| replaced_keys(repo, db).contains(index)),
+            ..Alter::new(format!("{sql};\n"))
+        });
     }
     constraint_comments(&name, repo, db, &mut alters);
     row_security(&name, repo, db, &mut alters);
@@ -857,9 +867,14 @@ fn identity_index_rebuilt(repo: &Table, db: &Table) -> bool {
 /// True when deploy drops and makes again the index, primary key or
 /// unique constraint that the repo's `cluster_on` names: [`indexes`]
 /// rebuilds a changed index, the dependents of a function drop one
-/// from the database side, and [`key_drops`] drops a changed key.
+/// from the database side, [`indexes`] rebuilds an index of a rebuilt
+/// group in `groups`, and [`key_drops`] drops a changed key.
 /// PostgreSQL clears the CLUSTER mark when it drops the index.
-fn cluster_index_rebuilt(repo: &Table, db: &Table) -> bool {
+fn cluster_index_rebuilt(
+    repo: &Table,
+    db: &Table,
+    groups: &IndexGroups,
+) -> bool {
     let Some(index) = &repo.cluster_on else {
         return false;
     };
@@ -871,7 +886,14 @@ fn cluster_index_rebuilt(repo: &Table, db: &Table) -> bool {
             .find(|i| &i.name == index)
             .cloned()
     };
-    matches!((find(repo), find(db)), (Some(r), d) if d.as_ref() != Some(&r))
+    let in_rebuilt_group = find(db).is_some_and(|i| {
+        groups.contains(&(db.schema.clone(), i.name.clone()))
+            || i.parent.as_deref().is_some_and(|parent| {
+                groups.contains(&parent_index(parent, &db.schema))
+            })
+    });
+    in_rebuilt_group
+        || matches!((find(repo), find(db)), (Some(r), d) if d.as_ref() != Some(&r))
         || dropped_keys(repo, db).contains(index)
 }
 
@@ -1027,6 +1049,40 @@ fn dropped_keys(repo: &Table, db: &Table) -> Vec<String> {
     for unique in db.unique_constraints.iter().flatten() {
         if !repo_unique.contains(unique) {
             names.push(key_name(&db.name, unique, "key"));
+        }
+    }
+    names
+}
+
+/// The names of the primary key and unique constraints of the project
+/// whose add replaces one that [`key_drops`] drops. The add is gated
+/// with the drop: without the drop it fails
+fn replaced_keys(
+    repo: &Table,
+    db: &Table,
+) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    if repo.primary_key != db.primary_key
+        && db.primary_key.is_some()
+        && let Some(pk) = &repo.primary_key
+    {
+        names.insert(key_name(&repo.name, pk, "pkey"));
+    }
+    let dropped = dropped_keys(repo, db);
+    let db_unique = db.unique_constraints.as_deref().unwrap_or_default();
+    for unique in repo.unique_constraints.iter().flatten() {
+        // a dropped constraint with the same columns is also
+        // replaced: without its drop, the add makes a duplicate
+        let name = key_name(&repo.name, unique, "key");
+        if !db_unique.contains(unique)
+            && (dropped.contains(&name)
+                || db_unique.iter().any(|existing| {
+                    existing.columns() == unique.columns()
+                        && dropped
+                            .contains(&key_name(&db.name, existing, "key"))
+                }))
+        {
+            names.insert(name);
         }
     }
     names
@@ -1907,12 +1963,9 @@ fn constraints(
     db: &Table,
     alters: &mut Vec<Alter>,
 ) -> bool {
-    // The add of a primary key or unique constraint that replaces one
-    // that [`key_drops`] drops is gated with the drop: without the drop
-    // it fails
-    let dropped = dropped_keys(repo, db);
-    let add_key = |kind: &str, key, replaces: bool| Alter {
-        destructive: replaces,
+    let replaced = replaced_keys(repo, db);
+    let add_key = |kind: &str, key, suffix: &str| Alter {
+        destructive: replaced.contains(&key_name(&repo.name, key, suffix)),
         ..Alter::new(format!(
             "ALTER TABLE {table} ADD {};\n",
             build::render_constraint(kind, key)
@@ -1921,21 +1974,12 @@ fn constraints(
     if repo.primary_key != db.primary_key
         && let Some(pk) = &repo.primary_key
     {
-        alters.push(add_key("PRIMARY KEY", pk, db.primary_key.is_some()));
+        alters.push(add_key("PRIMARY KEY", pk, "pkey"));
     }
     let db_unique = db.unique_constraints.as_deref().unwrap_or_default();
     for unique in repo.unique_constraints.iter().flatten() {
         if !db_unique.contains(unique) {
-            // a dropped constraint with the same columns is also
-            // replaced: without its drop, the add makes a duplicate
-            let replaces = dropped
-                .contains(&key_name(&repo.name, unique, "key"))
-                || db_unique.iter().any(|existing| {
-                    existing.columns() == unique.columns()
-                        && dropped
-                            .contains(&key_name(&db.name, existing, "key"))
-                });
-            alters.push(add_key("UNIQUE", unique, replaces));
+            alters.push(add_key("UNIQUE", unique, "key"));
         }
     }
     let repo_checks = repo.check_constraints.as_deref().unwrap_or_default();
@@ -6213,6 +6257,26 @@ mod tests {
                 .ends_with("ALTER TABLE test.users CLUSTER ON users_pkey;\n"),
             "{rendered}"
         );
+        // the mark on a new key whose add is gated is gated with it
+        let mut renamed = base_table();
+        renamed["primary_key"] = serde_json::json!({
+            "name": "users_new_pkey", "columns": ["id"],
+        });
+        renamed["cluster_on"] = serde_json::json!("users_new_pkey");
+        let alters =
+            statements(table(&parse_table(renamed), &on("users_pkey")));
+        let cluster = alters.last().expect("the CLUSTER ON");
+        assert_eq!(
+            cluster.sql,
+            "ALTER TABLE test.users CLUSTER ON users_new_pkey;\n"
+        );
+        assert!(cluster.destructive);
+        // the mark on an index that exists is not gated
+        assert!(
+            statements(table(&on("users_pkey"), &none))
+                .iter()
+                .all(|alter| !alter.destructive)
+        );
     }
 
     /// A CHECK expression with no outer parentheses, which PostgreSQL
@@ -6521,6 +6585,25 @@ mod tests {
                 "CREATE INDEX p1_at ON g.p1 USING btree ( at );\n\
                  ALTER INDEX g.p_at ATTACH PARTITION g.p1_at;\n",
             ]
+        );
+    }
+
+    /// A partition index that a rebuilt group makes again loses its
+    /// CLUSTER mark, so the partition marks it again
+    #[test]
+    fn a_rebuilt_group_marks_the_clustered_index_again() {
+        let (repo_parent, mut repo_child) = partitioned(None);
+        let (db_parent, mut db_child) = partitioned(Some("DESC"));
+        for table in [&mut repo_child, &mut db_child] {
+            table.cluster_on = Some(String::from("p1_at"));
+        }
+        let groups = rebuilt_index_groups(
+            [(&repo_parent, &db_parent), (&repo_child, &db_child)].into_iter(),
+        );
+        let child = statements(table_in(&repo_child, &db_child, &groups));
+        assert_eq!(
+            sql(&child).last(),
+            Some(&"ALTER TABLE g.p1 CLUSTER ON p1_at;\n")
         );
     }
 

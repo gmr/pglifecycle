@@ -1211,8 +1211,22 @@ fn more_statements(entry: &libpgdump::Entry, table: bool) -> bool {
             crate::ddl::split_statements(defn).iter().skip(1).any(
                 |statement| {
                     !statement.contains(" REPLICA IDENTITY USING INDEX ")
-                        && (!table || !statement.contains(" CLUSTER ON "))
+                        && (!table || !cluster_on(statement))
                 },
+            )
+        })
+}
+
+/// True when `statement` parses as ALTER TABLE ... CLUSTER ON. The
+/// parse, not a text search, identifies it, because a quoted name can
+/// contain the words CLUSTER ON
+fn cluster_on(statement: &str) -> bool {
+    crate::ddl::Parser::new()
+        .and_then(|mut parser| parser.parse(statement))
+        .is_ok_and(|parsed| {
+            matches!(
+                parsed.as_slice(),
+                [crate::ddl::Statement::ClusterOn { .. }]
             )
         })
 }
@@ -1745,6 +1759,18 @@ mod tests {
             assert!(dependents.labels.is_empty());
             assert!(!resolutions.contains_key(&3));
         }
+    }
+
+    /// Only a parsed CLUSTER ON is one; a quoted name that contains
+    /// the words is not
+    #[test]
+    fn cluster_on_is_identified_by_its_parse() {
+        assert!(cluster_on("ALTER TABLE test.t CLUSTER ON i;\n"));
+        assert!(!cluster_on(
+            "ALTER INDEX test.\"i CLUSTER ON x\" ALTER COLUMN 1 \
+             SET STATISTICS 100;\n"
+        ));
+        assert!(!cluster_on("ALTER TABLE test.t DISABLE TRIGGER tg;\n"));
     }
 
     /// The project keeps the CLUSTER ON of a table's index, so the
