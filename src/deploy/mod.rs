@@ -16,6 +16,7 @@ mod diff;
 mod privileges;
 pub(crate) mod routine_body;
 mod serial;
+mod stored_values;
 pub(crate) mod view_query;
 
 pub(crate) use serial::integer_type as serial_integer_type;
@@ -72,9 +73,11 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         libpgfmt::style::Style::PgDump,
         args.resolve_create_as,
     )?;
-    // a --dump file has no server to deparse a view query
+    // a --dump file has no server to deparse a view query, a column
+    // default or a partition bound
     if args.dump.is_none() {
         view_query::deparse(&mut project, &assembly, &args.connection);
+        stored_values::deparse(&mut project, &assembly, &args.connection);
     }
     let conflicts =
         sequence_owner_conflicts(&project.inventory, &assembly.sequences);

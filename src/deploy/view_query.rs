@@ -183,7 +183,7 @@ fn create_temp_view(
 }
 
 /// Whether `create` is one SQL statement and no more
-fn one_statement(create: &str) -> bool {
+pub(crate) fn one_statement(create: &str) -> bool {
     crate::ddl::Parser::new()
         .and_then(|mut parser| parser.parse(&format!("{create};")))
         .is_ok_and(|statements| statements.len() == 1)
@@ -222,7 +222,7 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
 /// `create`, with the query and the column names, is only in a dollar
 /// quote, and psql does not read it. The tag of each dollar quote does
 /// not occur in `create`; the two tags are different
-fn execute(create: &str) -> String {
+pub(crate) fn execute(create: &str) -> String {
     let inner = dollar_tag(create, "pgl_q");
     let outer = dollar_tag(create, "pgl_o");
     // `create` ends with a line break, thus the end of the query and

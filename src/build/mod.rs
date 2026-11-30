@@ -5148,7 +5148,9 @@ fn render_partition_bound(value: &Value) -> String {
     }
 }
 
-fn render_partition_column(column: &TablePartitionColumn) -> String {
+pub(crate) fn render_partition_column(
+    column: &TablePartitionColumn,
+) -> String {
     match column {
         TablePartitionColumn::Name(name) => quote_ident(name),
         TablePartitionColumn::Detailed {

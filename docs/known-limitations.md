@@ -76,6 +76,12 @@ These limits are new on this page:
   text. Then a query without the casts is a change on each deploy:
   `CREATE OR REPLACE VIEW` for a view, and a drop and create for a
   materialized view. Write them as `pull` writes them.
+- **Column defaults and partition bounds with `--dump`.** PostgreSQL
+  keeps a default `'x'` on a text column as `'x'::text`, and a RANGE
+  bound `'2020-01-01'` on a timestamp key as `'2020-01-01 00:00:00'`.
+  Against a live database, the server gives the stored form, so these
+  are not a change. With `--dump`, deploy compares the text. Write
+  them as `pull` writes them.
 
 ## Deploy: order and rebuild limits
 
