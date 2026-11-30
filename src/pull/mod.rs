@@ -968,6 +968,24 @@ impl Assembly {
                     diagnostics::leave();
                     match parsed {
                         Ok(statements) => {
+                            // an ALTER ... OWNER TO in the entry (as 1.x
+                            // wrote them) names the owner of the object
+                            // that the entry creates; it wins over the
+                            // TOC owner
+                            let owned;
+                            let entry = match statement_owner(&statements) {
+                                Some(owner)
+                                    if entry.owner.as_deref()
+                                        != Some(owner) =>
+                                {
+                                    owned = libpgdump::Entry {
+                                        owner: Some(owner.to_string()),
+                                        ..entry.clone()
+                                    };
+                                    &owned
+                                }
+                                _ => entry,
+                            };
                             for statement in cancel_revokes(statements) {
                                 self.apply(statement, entry);
                             }
@@ -1757,6 +1775,8 @@ impl Assembly {
                     self.is_template = is_template;
                 }
             }
+            // ingest has set the entry owner from it
+            Statement::Owner(_) => {}
             Statement::Unsupported(kind) => {
                 log::warn!("Cannot model {}: {kind}", entry_label(entry));
                 self.push_remaining(entry);
@@ -3232,6 +3252,17 @@ fn merge_options(into: &mut models::RoleOptions, from: models::RoleOptions) {
     );
 }
 
+/// The role of the last ALTER ... OWNER TO in an entry, if any
+fn statement_owner(statements: &[Statement]) -> Option<&str> {
+    statements
+        .iter()
+        .rev()
+        .find_map(|statement| match statement {
+            Statement::Owner(owner) => Some(owner.as_str()),
+            _ => None,
+        })
+}
+
 /// Drop REVOKE statements cancelled by an identical GRANT in the same
 /// entry (pg_dump pairs `REVOKE ALL` with the explicit grants;
 /// generate_project.py `_maybe_ignore_revoke`)
@@ -3982,6 +4013,54 @@ mod tests {
             configuration.mappings.as_ref().unwrap()["word"],
             vec![String::from("simple")]
         );
+    }
+
+    /// An entry that carries ALTER ... OWNER TO after its CREATE (as
+    /// pglifecycle 1.x wrote them) is modeled whole, and the statement
+    /// gives the owner: it is more specific than the TOC owner
+    #[test]
+    fn owner_statement_in_entry_sets_owner() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        let entries = [
+            (
+                OT::Function,
+                "f()",
+                "CREATE FUNCTION s.f() RETURNS integer\n    \
+                 LANGUAGE sql AS $$ SELECT 1 $$;\n\n\
+                 ALTER FUNCTION s.f() OWNER TO alice;",
+            ),
+            (
+                OT::MaterializedView,
+                "mv",
+                "CREATE MATERIALIZED VIEW s.mv AS SELECT 1 AS a;\n\n\
+                 ALTER TABLE IF EXISTS s.mv OWNER TO postgres;",
+            ),
+            (
+                OT::MaterializedView,
+                "mv2",
+                "CREATE MATERIALIZED VIEW s.mv2 AS SELECT 1 AS a;\n\n\
+                 ALTER MATERIALIZED VIEW s.mv2 OWNER TO \"Bob\";",
+            ),
+        ];
+        for (desc, tag, defn) in entries {
+            dump.add_entry(
+                desc,
+                Some("s"),
+                Some(tag),
+                Some("postgres"),
+                Some(defn),
+                None,
+                None,
+                &[],
+            )
+            .expect("add_entry failed");
+        }
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        assert_eq!(assembly.functions[0].owner, "alice");
+        assert_eq!(assembly.materialized_views[0].owner, "postgres");
+        assert_eq!(assembly.materialized_views[1].owner, "Bob");
     }
 
     /// An event trigger entry with no owner gives no owner, thus
