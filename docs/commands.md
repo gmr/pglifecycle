@@ -911,13 +911,14 @@ entry as a plain table with these columns, and its comments and indexes
 attach to it as usual. The project has the structure of the table only:
 the rows of the query are not data of the project.
 
-The dump is not trusted, thus the query does not run. The server, not
-`pull`, checks that the query is one `SELECT`: a cursor for it must
-open (a cursor refuses a second statement or a statement that is not a
-query), and `pull` does not fetch from it. To open the cursor, the
-server plans the query, and the planner can call an `IMMUTABLE`
-function that has constant arguments. A view only analyzes the query.
-A statement timeout of 30 seconds applies. Use a server and a role that
+The dump is not trusted, thus the server does not plan or run the
+query: a view only analyzes it. Before any statement runs, the server,
+not `pull`, checks that the view statement is one statement. It asks
+for a cursor for the statement, and compares the error with the error
+for a known view statement (a cursor refuses a view statement, and
+gives a different error for more than one statement). The server gives
+these errors after it parses the text and before it plans it. A
+statement timeout of 30 seconds applies. Use a server and a role that
 you trust with the text of the dump all the same.
 
 Without `--resolve-create-as`, `pull` does not connect, and the entry
