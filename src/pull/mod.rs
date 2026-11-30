@@ -1053,6 +1053,7 @@ impl Assembly {
             }
         }
         let mut removed = std::collections::HashSet::new();
+        let mut retained = Vec::new();
         let mut folds = Vec::with_capacity(attaches.len());
         for (parent, mut partition) in attaches {
             let key = (partition.schema.clone(), partition.name.clone());
@@ -1063,6 +1064,9 @@ impl Assembly {
                 // parent's partitions, modeled by its bounds
                 Some(child) if self.has_own_properties(child, &key) => {
                     partition.attached = Some(true);
+                    if self.inherited_columns.contains_key(&key) {
+                        retained.push((key, parent.clone()));
+                    }
                 }
                 Some(child) => {
                     if partition.comment.is_none() {
@@ -1087,6 +1091,7 @@ impl Assembly {
             !removed.contains(&(t.schema.clone(), t.name.clone()))
         });
         self.rebuild_table_index();
+        self.inherit_partition_checks(&retained);
         for (parent, partition) in folds {
             match self.find_table(&parent) {
                 Some(table) => {
@@ -1148,6 +1153,50 @@ impl Assembly {
                 .collect(),
         );
         self.inherited_columns.insert(key, inherited);
+    }
+
+    /// Give each `PARTITION OF` child that stays a table the CHECK
+    /// constraints of its parent that it does not declare, with their
+    /// names. PostgreSQL makes them in the partition. Build makes the
+    /// child as a table, then attaches it, and ATTACH PARTITION
+    /// refuses a table that does not have the CHECKs of its parent. A
+    /// child of a child gets the CHECKs of all its ancestors, thus do
+    /// it again until no child changes.
+    fn inherit_partition_checks(
+        &mut self,
+        children: &[((String, String), QualifiedName)],
+    ) {
+        loop {
+            let mut changed = false;
+            for (key, parent) in children {
+                let Some(checks) = self
+                    .find_table(parent)
+                    .and_then(|p| p.with_table_checks().check_constraints)
+                else {
+                    continue;
+                };
+                let Some(child) = self
+                    .table_index
+                    .get(key)
+                    .and_then(|&i| self.tables.get_mut(i))
+                else {
+                    continue;
+                };
+                for check in checks {
+                    let mut own = child.check_constraints.iter().flatten();
+                    if !own.any(|c| c.name == check.name) {
+                        child
+                            .check_constraints
+                            .get_or_insert_default()
+                            .push(check);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Whether `child`, a partition, has properties of its own (see
@@ -5072,7 +5121,8 @@ mod tests {
             "test",
             "p",
             "CREATE TABLE test.p (id integer GENERATED ALWAYS AS \
-             IDENTITY (SEQUENCE NAME test.p_seq) NOT NULL, note text) \
+             IDENTITY (SEQUENCE NAME test.p_seq) NOT NULL, note text, \
+             CONSTRAINT positive CHECK (id > 0)) \
              PARTITION BY LIST (id);",
         );
         let mut assembly = Assembly::default();
@@ -5081,6 +5131,14 @@ mod tests {
         let root = assembly.tables.iter().find(|t| t.name == "p").unwrap();
         assert!(root.columns.as_ref().unwrap()[0].generated.is_some());
         let leaf = assembly.tables.iter().find(|t| t.name == "l").unwrap();
+        // ATTACH PARTITION refuses a table without the parent's CHECKs
+        let checks: Vec<_> = leaf
+            .check_constraints
+            .iter()
+            .flatten()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(checks, ["positive"]);
         let columns: Vec<_> = leaf
             .columns
             .iter()
