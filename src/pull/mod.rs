@@ -583,6 +583,9 @@ pub struct RoleState {
     pub options: models::RoleOptions,
     pub password: Option<String>,
     pub valid_until: Option<String>,
+    /// The statements that set VALID UNTIL. They go to remaining.yaml
+    /// if the role is NOLOGIN after all its statements are merged.
+    valid_until_statements: Vec<String>,
     pub settings: Map<String, Value>,
     pub grants: AclMaps,
     pub revocations: AclMaps,
@@ -999,6 +1002,7 @@ impl Assembly {
         self.apply_attached_partitions();
         self.apply_default_row_security();
         self.apply_empty_argument_lists();
+        self.keep_nologin_valid_until();
         task.finish();
         Ok(())
     }
@@ -1177,6 +1181,7 @@ impl Assembly {
                 }
             }
         }
+        self.keep_nologin_valid_until();
         Ok(())
     }
 
@@ -1770,25 +1775,19 @@ impl Assembly {
     fn apply_role_statement(&mut self, statement: Statement, source: &str) {
         let created = matches!(statement, Statement::CreateRole(_));
         match statement {
+            // role.yml has no valid_until, so a NOLOGIN role keeps its
+            // VALID UNTIL statements in remaining.yaml as well. A later
+            // ALTER ROLE can change LOGIN, so keep_nologin_valid_until
+            // decides after all statements are merged. A password alone
+            // is a secret that cannot log in, so it is not a reason to
+            // keep the statement.
             Statement::CreateRole(def) | Statement::AlterRole(def)
-                if def.password.is_some() || def.valid_until.is_some() =>
+                if def.valid_until.is_some() =>
             {
-                let name = def.name.clone();
-                let valid_until = def.valid_until.is_some();
+                self.role(&def.name)
+                    .valid_until_statements
+                    .push(source.to_string());
                 self.merge_role(def, created);
-                // role.yml has no password or valid_until. A NOLOGIN
-                // role keeps a VALID UNTIL statement in remaining.yaml
-                // as well. A password alone is a secret that cannot
-                // log in, so it is not a reason to keep the statement.
-                if self.role(&name).options.login != Some(true) {
-                    log::warn!(
-                        "Role {name} is NOLOGIN: role.yml cannot hold its \
-                         PASSWORD or VALID UNTIL"
-                    );
-                    if valid_until {
-                        self.push_role_remaining(source);
-                    }
-                }
             }
             Statement::CreateRole(def) => self.merge_role(def, true),
             Statement::AlterRole(def) => self.merge_role(def, false),
@@ -1906,6 +1905,28 @@ impl Assembly {
 
     fn tablespace(&mut self, name: &str) -> Option<&mut models::Tablespace> {
         self.tablespaces.iter_mut().find(|t| t.name == name)
+    }
+
+    /// Keep the VALID UNTIL statements of each role that is NOLOGIN
+    /// after all its statements are merged; role.yml cannot hold them
+    fn keep_nologin_valid_until(&mut self) {
+        let mut kept = Vec::new();
+        for (name, state) in &mut self.roles {
+            let statements = std::mem::take(&mut state.valid_until_statements);
+            if state.options.login == Some(true)
+                || (state.password.is_none() && state.valid_until.is_none())
+            {
+                continue;
+            }
+            log::warn!(
+                "Role {name} is NOLOGIN: role.yml cannot hold its PASSWORD \
+                 or VALID UNTIL"
+            );
+            kept.extend(statements);
+        }
+        for source in kept {
+            self.push_role_remaining(&source);
+        }
     }
 
     /// Keep a statement of the globals dump that has nowhere to go
@@ -5268,7 +5289,7 @@ mod tests {
             .filter_map(|r| r.defn.as_deref())
             .collect();
         assert_eq!(kept.len(), 2, "{kept:?}");
-        assert!(kept[0].contains("CREATE ROLE old"));
+        assert!(kept.iter().any(|k| k.contains("CREATE ROLE old")));
         assert!(assembly.roles["ro"].created);
         assert!(assembly.roles["old"].created);
 
@@ -5294,6 +5315,35 @@ mod tests {
         let files = render(&["--include-password-hashes"]);
         assert!(files.contains(MD5));
         assert!(files.contains(SCRAM));
+    }
+
+    /// A later ALTER ROLE that changes LOGIN decides whether a VALID
+    /// UNTIL statement is kept in remaining.yaml
+    #[test]
+    fn valid_until_is_kept_by_final_login() {
+        let kept = |sql: &str| {
+            let mut assembly = Assembly::default();
+            assembly.ingest_roles(sql).unwrap();
+            assembly
+                .remaining
+                .iter()
+                .filter_map(|r| r.defn.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(
+                "CREATE USER app VALID UNTIL '2030-01-01';\n\
+                 ALTER ROLE app WITH NOLOGIN;\n"
+            ),
+            ["CREATE USER app VALID UNTIL '2030-01-01';"]
+        );
+        assert!(
+            kept(
+                "CREATE ROLE app VALID UNTIL '2030-01-01';\n\
+                 ALTER ROLE app WITH LOGIN;\n"
+            )
+            .is_empty()
+        );
     }
 
     /// LOGIN roles become users, NOLOGIN roles stay roles, and reserved
