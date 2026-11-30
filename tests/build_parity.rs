@@ -1787,8 +1787,8 @@ fn builds_table_data() {
 
 /// Deviation 118: a CSV value with a tab and a newline keeps them as
 /// COPY escapes in the archive, so a restore gives the original value.
-/// A CSV file with only a header row gives a TABLE DATA entry with no
-/// rows, and an empty CSV file gives no entry.
+/// A CSV file with only a header row and an empty CSV file give no
+/// entry.
 #[test]
 fn builds_escaped_and_empty_table_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -1821,16 +1821,13 @@ fn builds_escaped_and_empty_table_data() {
     let rows: Vec<&str> =
         dump.table_data("test", "escaped").unwrap().collect();
     assert_eq!(rows, ["1\ta\\tb\\nc"]);
-    // as pg_dump and the Python implementation do for an empty table,
-    // a header-only file gives a COPY with no rows
     let entry = |table| {
         dump.lookup_entry(&libpgdump::ObjectType::TableData, "test", table)
     };
-    assert_eq!(
-        entry("header_only").and_then(|e| e.copy_stmt.as_deref()),
-        Some("COPY test.header_only (id, value) FROM stdin;\n")
+    assert!(
+        entry("header_only").is_none(),
+        "a header-only CSV gives data"
     );
-    assert_eq!(dump.table_data("test", "header_only").unwrap().count(), 0);
     assert!(entry("no_header").is_none(), "an empty CSV gives data");
 }
 

@@ -436,7 +436,9 @@
 //!      script ran the next statement as data. The COPY statement
 //!      quotes each column name. A sequence gets a SEQUENCE SET entry
 //!      only when the column it is owned by has a value: the Python
-//!      restarted it at 1 for an empty file. An identity column also
+//!      restarted it at 1 for an empty file. A file with no rows (an
+//!      empty file or only a header) adds no TABLE DATA entry, where
+//!      the Python added an empty COPY. An identity column also
 //!      restarts its sequence, which the Python did not, so a later
 //!      insert does not repeat a loaded value. The restart is not
 //!      less than the minimum of the sequence. The data is added by

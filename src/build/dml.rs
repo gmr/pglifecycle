@@ -1,7 +1,8 @@
 //! Table data from the `dml/` directory of a project (ports
 //! generate_dump.py `_process_dml`). Each `dml/<schema>/<table>.csv`
 //! becomes a TABLE DATA entry of the table. The first line of the file
-//! names the columns. A value is written as it is, so `\N` is NULL.
+//! names the columns, and a file with no rows adds no entry. A value
+//! is written as it is, so `\N` is NULL.
 //! When a sequence is owned by a column of the table, a SEQUENCE SET
 //! entry restarts it after the last value of that column in the
 //! direction of the sequence. A column that the file does not name
@@ -64,11 +65,6 @@ fn add_file(
         .iter()
         .map(String::from)
         .collect();
-    // an empty file has no columns; COPY with an empty column list
-    // does not restore, so add no data
-    if columns.is_empty() {
-        return Ok(());
-    }
     let mut restarts: Vec<(Restart, usize)> = restarts(project, schema, table)
         .into_iter()
         .filter_map(|r| {
@@ -77,11 +73,13 @@ fn add_file(
         })
         .collect();
     let mut data = String::new();
+    let mut rows = 0;
     let mut record = csv::StringRecord::new();
     while reader
         .read_record(&mut record)
         .map_err(|e| error(e.to_string()))?
     {
+        rows += 1;
         for (i, value) in record.iter().enumerate() {
             if i > 0 {
                 data.push('\t');
@@ -102,6 +100,11 @@ fn add_file(
                 Some(last) => last.max(value),
             });
         }
+    }
+    // a file with no rows (an empty file or only a header) adds no
+    // data; COPY with an empty column list does not restore
+    if rows == 0 {
+        return Ok(());
     }
     // pg_dump ends the data with the end-of-data marker; a restore to
     // a script needs it
