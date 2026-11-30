@@ -266,26 +266,31 @@ fn column_with_named_check(
     table: &mut Table,
 ) -> Column {
     let mut column = column(node, src);
+    // the column keeps the last CHECK that has no name, as column()
+    // does; a CHECK with a name goes to the table
+    column.check_constraint = None;
     for qual in node.find_all("ColConstraint") {
-        let (Some(name), Some(elem)) = (
-            qual.child_of_kind("name"),
-            qual.child_of_kind("ColConstraintElem"),
-        ) else {
+        let Some(elem) = qual.child_of_kind("ColConstraintElem") else {
             continue;
         };
         if elem.child_of_kind("kw_check").is_none() {
             continue;
         }
-        if let Some(expr) = elem.child_of_kind("a_expr") {
-            column.check_constraint = None;
-            table.check_constraints.get_or_insert_default().push(
-                CheckConstraint {
+        let Some(expr) = elem.child_of_kind("a_expr") else {
+            continue;
+        };
+        let expression = expr.text(src).to_string();
+        match qual.child_of_kind("name") {
+            Some(name) => table
+                .check_constraints
+                .get_or_insert_default()
+                .push(CheckConstraint {
                     name: unquote(name.text(src)),
-                    expression: expr.text(src).to_string(),
+                    expression,
                     enforced: None,
                     not_valid: None,
-                },
-            );
+                }),
+            None => column.check_constraint = Some(expression),
         }
     }
     column
@@ -2129,6 +2134,22 @@ mod tests {
             columns[2].check_constraint.as_deref(),
             Some("c IS NOT NULL")
         );
+    }
+
+    #[test]
+    fn a_named_column_check_keeps_the_unnamed_check() {
+        let Statement::CreateTable(table) = parse_one(
+            "CREATE TABLE s.t (a integer CONSTRAINT upper_bound \
+             CHECK (a < 10) CHECK (a > 0));",
+        ) else {
+            panic!("expected CreateTable")
+        };
+        let columns = table.columns.unwrap();
+        assert_eq!(columns[0].check_constraint.as_deref(), Some("a > 0"));
+        let checks = table.check_constraints.unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "upper_bound");
+        assert_eq!(checks[0].expression, "a < 10");
     }
 
     #[test]
