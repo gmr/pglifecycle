@@ -30,13 +30,6 @@ use crate::models;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     CreateTable(Box<models::Table>),
-    /// CREATE TABLE ... PARTITION OF `parent` FOR VALUES ... — folded
-    /// into the parent table's `partitions` list during pull assembly
-    /// rather than modeled as a standalone table
-    CreateTablePartition {
-        parent: QualifiedName,
-        partition: models::TablePartition,
-    },
     /// CREATE INDEX — `table` is the qualified relation name
     CreateIndex {
         table: QualifiedName,
@@ -50,7 +43,8 @@ pub enum Statement {
     },
     /// ALTER TABLE ONLY `parent` ATTACH PARTITION `child` FOR VALUES ...
     /// — pg_dump emits partition children as a plain CREATE TABLE plus
-    /// this separate ATTACH rather than inline `PARTITION OF`; the pull
+    /// this separate ATTACH rather than inline `PARTITION OF` (which
+    /// the parser also splits into the two statements); the pull
     /// assembly folds the already-ingested child into the parent's
     /// `partitions` and drops the standalone child table
     AttachPartition {
@@ -409,7 +403,7 @@ impl Parser {
 
 fn dispatch(node: &Node, src: &str) -> Result<Vec<Statement>, String> {
     match node.kind() {
-        "CreateStmt" => Ok(vec![table::create_table(node, src)?]),
+        "CreateStmt" => table::create_table(node, src),
         "IndexStmt" => Ok(vec![table::create_index(node, src)?]),
         "AlterTableStmt" => table::alter_table(node, src),
         "CreateSchemaStmt" => Ok(vec![object::create_schema(node, src)?]),
@@ -493,6 +487,7 @@ fn dispatch(node: &Node, src: &str) -> Result<Vec<Statement>, String> {
         "RevokeStmt" => Ok(vec![acl::grant(node, src, true)?]),
         "GrantRoleStmt" => Ok(vec![acl::grant_role(node, src, false)?]),
         "RevokeRoleStmt" => Ok(vec![acl::grant_role(node, src, true)?]),
+        "AlterGroupStmt" => Ok(vec![acl::alter_group(node, src)]),
         "CreateRoleStmt" | "CreateUserStmt" | "CreateGroupStmt"
         | "AlterRoleStmt" => Ok(vec![acl::role(node, src)?]),
         // A 1.x build writes DROP ROLE / USER / GROUP IF EXISTS before
