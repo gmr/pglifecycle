@@ -705,7 +705,10 @@ pub(crate) fn without_role_passwords(sql: &str) -> Option<String> {
     // remove from the end, so the earlier byte offsets stay correct
     for elem in root.find_all("AlterOptRoleElem").iter().rev() {
         if elem.has("kw_password") {
-            let start = out[..elem.start_byte()].trim_end().len();
+            // keep a newline before PASSWORD, as it can end a
+            // `--` comment
+            let start =
+                out[..elem.start_byte()].trim_end_matches([' ', '\t']).len();
             let end = elem.end_byte();
             // keep one space when a token follows with no space
             // between, as in `PASSWORD 'x'VALID UNTIL`
@@ -784,6 +787,18 @@ mod role_password_tests {
             .set_language(&tree_sitter_postgres::LANGUAGE.into())
             .unwrap();
         assert!(!parser.parse(&out, None).unwrap().root_node().has_error());
+    }
+
+    #[test]
+    fn password_removal_keeps_comment_newline() {
+        let sql = "CREATE ROLE r NOLOGIN -- note\n\
+                   PASSWORD 'md5abc' VALID UNTIL '2030-01-01';";
+        let out = without_role_passwords(sql).unwrap();
+        assert_eq!(
+            out,
+            "CREATE ROLE r NOLOGIN -- note\n VALID UNTIL '2030-01-01';"
+        );
+        assert!(!out.contains("md5"));
     }
 }
 
