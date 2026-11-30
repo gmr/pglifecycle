@@ -195,6 +195,21 @@ pub(crate) fn role(node: &Node, src: &str) -> Result<Statement, String> {
         .find("RoleSpec")
         .map(|n| unquote(n.text(src)))
         .ok_or_else(|| format!("{} without a role name", node.kind()))?;
+    // USER, ROLE, ADMIN and IN ROLE / IN GROUP set memberships, which
+    // the role model does not hold; keep the entry unsupported
+    let membership = node
+        .find_all("AlterOptRoleElem")
+        .iter()
+        .any(|elem| elem.has("kw_user"))
+        || node.find_all("CreateOptRoleElem").iter().any(|elem| {
+            elem.has("kw_admin") || elem.has("kw_role") || elem.has("kw_in")
+        });
+    if membership {
+        return Ok(Statement::Unsupported(format!(
+            "{} with a membership clause",
+            node.kind()
+        )));
+    }
     let mut def = RoleDef {
         name,
         ..RoleDef::default()
@@ -585,6 +600,26 @@ mod tests {
             panic!("expected Acl")
         };
         assert!(acl.with_grant_option);
+    }
+
+    #[test]
+    fn role_membership_clauses_are_unsupported() {
+        for sql in [
+            "CREATE GROUP staff WITH USER app;",
+            "CREATE ROLE r ROLE app;",
+            "CREATE ROLE r ADMIN app;",
+            "CREATE USER app IN ROLE staff;",
+            "CREATE USER app IN GROUP staff;",
+        ] {
+            assert!(
+                matches!(parse_one(sql), Statement::Unsupported(_)),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            parse_one("CREATE GROUP staff WITH NOLOGIN;"),
+            Statement::CreateRole(_)
+        ));
     }
 
     #[test]
