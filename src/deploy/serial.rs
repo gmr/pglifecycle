@@ -125,7 +125,18 @@ pub(crate) fn expand(
             };
             // the database column is serial too (a dump that keeps the
             // serial type): both sides are in the same form
-            if integer_type(&existing.data_type).is_some() {
+            if let Some(stored) = integer_type(&existing.data_type) {
+                // ALTER COLUMN ... TYPE refuses a serial type: a width
+                // change uses the integer type
+                if stored != data_type {
+                    column.data_type = data_type.to_string();
+                }
+                // a serial column is NOT NULL on the two sides: when
+                // the project omits nullable, use the database value,
+                // thus the diff drops no NOT NULL
+                if column.nullable.is_none() {
+                    column.nullable = existing.nullable;
+                }
                 continue;
             }
             let owner = names::name(&format!(
@@ -593,6 +604,28 @@ mod tests {
             columns(&project),
             serde_json::json!([
                 {"name": "s", "data_type": "smallserial", "nullable": false},
+            ])
+        );
+    }
+
+    /// A serial column of the database with a different width gets
+    /// the integer type, which ALTER COLUMN ... TYPE accepts. A column
+    /// that omits nullable gets the database value.
+    #[test]
+    fn serial_in_the_database_with_other_width() {
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "s", "data_type": "bigserial"}],
+            })],
+            vec![],
+        );
+        let implied = expand(&mut project, &database());
+        assert!(implied.is_empty());
+        assert_eq!(
+            columns(&project),
+            serde_json::json!([
+                {"name": "s", "data_type": "bigint", "nullable": false},
             ])
         );
     }
