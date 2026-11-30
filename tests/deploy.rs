@@ -526,4 +526,10 @@ fn table_acl_without_a_dependency_does_not_match_a_routine() {
         !script.contains("TABLE s."),
         "unexpected table privileges in:\n{script}"
     );
+    // the table drop is withheld with no warning, but a withheld
+    // REVOKE on the function gets one
+    assert!(
+        !script.contains("-- WARNING:"),
+        "unexpected withheld privilege change in:\n{script}"
+    );
 }
