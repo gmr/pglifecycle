@@ -686,6 +686,11 @@ ALTER TABLE test.replica_nothing REPLICA IDENTITY NOTHING;
 CREATE TABLE test.replica_index (id INTEGER NOT NULL);
 CREATE UNIQUE INDEX replica_index_id ON test.replica_index (id);
 ALTER TABLE test.replica_index REPLICA IDENTITY USING INDEX replica_index_id;
+-- A replica identity on a primary key. The convergence gate changes
+-- the key: deploy drops and adds it again, and then has to set the
+-- identity again
+CREATE TABLE test.replica_key (id INTEGER PRIMARY KEY, other INTEGER);
+ALTER TABLE test.replica_key REPLICA IDENTITY USING INDEX replica_key_pkey;
 -- CLUSTER ON a primary key and on an index that is also the replica
 -- identity. pg_dump writes each in the entry of the constraint or the
 -- index that it names.

@@ -732,11 +732,17 @@ fn table_in(repo: &Table, db: &Table, groups: &IndexGroups) -> Resolution {
         db.rules.as_deref().unwrap_or_default(),
         &mut alters,
     );
-    // after the indexes, which a USING INDEX identity may name. A
-    // rebuilt identity index loses its mark, so the identity is set
-    // again although both sides name the same index.
+    // after the indexes and the key constraints, which a USING INDEX
+    // identity and CLUSTER ON name. A rebuilt index or key loses its
+    // mark, so the mark is set again although both sides name the same
+    // index. The mark on a key whose add is gated is gated with it:
+    // without the add, the key does not exist.
+    let identity_index = match &repo.replica_identity {
+        Some(ReplicaIdentity::Index { index }) => Some(index),
+        _ => None,
+    };
     if repo.replica_identity != db.replica_identity
-        || identity_index_rebuilt(repo, db)
+        || index_rebuilt(identity_index, repo, db, groups)
     {
         let sql = build::render_replica_identity(
             repo.replica_identity.as_ref(),
@@ -746,15 +752,14 @@ fn table_in(repo: &Table, db: &Table, groups: &IndexGroups) -> Resolution {
         .unwrap_or_else(|| {
             format!("ALTER TABLE ONLY {name} REPLICA IDENTITY DEFAULT")
         });
-        alters.push(Alter::new(format!("{sql};\n")));
+        alters.push(Alter {
+            destructive: identity_index
+                .is_some_and(|index| replaced_keys(repo, db).contains(index)),
+            ..Alter::new(format!("{sql};\n"))
+        });
     }
-    // after the indexes and the key constraints, which CLUSTER ON
-    // names. A rebuilt index or key loses its mark, so the mark is set
-    // again although both sides name the same index. The mark on a key
-    // whose add is gated is gated with it: without the add, the key
-    // does not exist.
     if repo.cluster_on != db.cluster_on
-        || cluster_index_rebuilt(repo, db, groups)
+        || index_rebuilt(repo.cluster_on.as_ref(), repo, db, groups)
     {
         let sql = match &repo.cluster_on {
             Some(index) => build::render_cluster_on(&name, index),
@@ -846,36 +851,20 @@ fn partitions(
     true
 }
 
-/// True when [`indexes`] drops and creates the index that the repo's
-/// USING INDEX replica identity names. PostgreSQL clears the identity
-/// mark when it drops the index, and the new index does not get it.
-fn identity_index_rebuilt(repo: &Table, db: &Table) -> bool {
-    let Some(ReplicaIdentity::Index { index }) = &repo.replica_identity else {
-        return false;
-    };
-    let find = |table: &Table| {
-        table
-            .indexes
-            .iter()
-            .flatten()
-            .find(|i| &i.name == index)
-            .cloned()
-    };
-    matches!((find(repo), find(db)), (Some(r), Some(d)) if r != d)
-}
-
-/// True when deploy drops and makes again the index, primary key or
-/// unique constraint that the repo's `cluster_on` names: [`indexes`]
-/// rebuilds a changed index, the dependents of a function drop one
-/// from the database side, [`indexes`] rebuilds an index of a rebuilt
-/// group in `groups`, and [`key_drops`] drops a changed key.
-/// PostgreSQL clears the CLUSTER mark when it drops the index.
-fn cluster_index_rebuilt(
+/// True when deploy drops and makes again `index`, an index, primary
+/// key or unique constraint that the repo's USING INDEX replica
+/// identity or `cluster_on` names: [`indexes`] rebuilds a changed
+/// index, the dependents of a function drop one from the database
+/// side, [`indexes`] rebuilds an index of a rebuilt group in `groups`,
+/// and [`key_drops`] drops a changed key. PostgreSQL clears the
+/// identity and the CLUSTER mark when it drops the index.
+fn index_rebuilt(
+    index: Option<&String>,
     repo: &Table,
     db: &Table,
     groups: &IndexGroups,
 ) -> bool {
-    let Some(index) = &repo.cluster_on else {
+    let Some(index) = index else {
         return false;
     };
     let find = |table: &Table| {
@@ -6219,6 +6208,42 @@ mod tests {
         );
         // an unchanged identity index is left alone
         assert!(sql(&statements(table(&repo, &repo))).is_empty());
+        // an identity index that the database does not have, for
+        // example after the dependents of a function drop it
+        let mut missing = repo.clone();
+        missing.indexes = None;
+        assert_eq!(
+            sql(&statements(table(&repo, &missing))).last(),
+            Some(
+                &"ALTER TABLE ONLY test.users REPLICA IDENTITY USING INDEX \
+                  users_email;\n"
+            )
+        );
+    }
+
+    /// PostgreSQL clears the identity when deploy drops and adds again
+    /// the key that the identity names, so the identity is set again.
+    /// The add of the key is gated with its drop, and the identity is
+    /// gated with the add: without the add, the key does not exist.
+    #[test]
+    fn rebuilt_identity_key_sets_the_identity_again() {
+        let keyed = |columns: serde_json::Value| {
+            let mut table = base_table();
+            table["primary_key"] = columns;
+            table["replica_identity"] =
+                serde_json::json!({"index": "users_pkey"});
+            parse_table(table)
+        };
+        let db = keyed(serde_json::json!(["id"]));
+        let repo = keyed(serde_json::json!(["id", "email"]));
+        let alters = statements(table(&repo, &db));
+        let identity = alters.last().expect("the replica identity");
+        assert_eq!(
+            identity.sql,
+            "ALTER TABLE ONLY test.users REPLICA IDENTITY USING INDEX \
+             users_pkey;\n"
+        );
+        assert!(identity.destructive);
     }
 
     #[test]
