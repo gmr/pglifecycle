@@ -260,7 +260,8 @@ pub(crate) fn inherits(node: &Node, src: &str) -> Option<Vec<String>> {
 /// CHECKs of `table`. The column model has no name for its CHECK, and
 /// PostgreSQL keeps a column CHECK as a CHECK of the table. The name
 /// is necessary: a CHECK of a partition merges with the CHECK of the
-/// parent that has the same name.
+/// parent that has the same name. A PRIMARY KEY or UNIQUE of the
+/// column also goes to `table`, because the column model has no key.
 fn column_with_named_check(
     node: &Node,
     src: &str,
@@ -274,6 +275,36 @@ fn column_with_named_check(
         let Some(elem) = qual.child_of_kind("ColConstraintElem") else {
             continue;
         };
+        let name = qual.child_of_kind("name").map(|n| unquote(n.text(src)));
+        // a column PRIMARY KEY or UNIQUE is the table constraint on
+        // that one column, as PostgreSQL keeps it
+        let key = |name| {
+            let mut key = constraint_columns(&elem, src, &name);
+            if let ConstraintColumns::Columns(columns)
+            | ConstraintColumns::Detailed { columns, .. } = &mut key
+            {
+                columns.push(column.name.clone());
+            }
+            key
+        };
+        // USING INDEX TABLESPACE of the key: the same first-value-wins
+        // rule as the table-level constraint
+        if table.index_tablespace.is_none() {
+            table.index_tablespace = elem
+                .find("OptConsTableSpace")
+                .and_then(|n| n.find("name"))
+                .map(|n| unquote(n.text(src)));
+        }
+        if elem.child_of_kind("kw_primary").is_some() {
+            let key = TableConstraint::PrimaryKey(key(name.clone()));
+            apply_constraint(table, name, key);
+            continue;
+        }
+        if elem.child_of_kind("kw_unique").is_some() {
+            let key = TableConstraint::Unique(key(name.clone()));
+            apply_constraint(table, name, key);
+            continue;
+        }
         if elem.child_of_kind("kw_check").is_none() {
             continue;
         }
@@ -281,12 +312,12 @@ fn column_with_named_check(
             continue;
         };
         let expression = expr.text(src).to_string();
-        match qual.child_of_kind("name") {
+        match name {
             Some(name) => table
                 .check_constraints
                 .get_or_insert_default()
                 .push(CheckConstraint {
-                    name: unquote(name.text(src)),
+                    name,
                     expression,
                     enforced: None,
                     not_valid: None,
@@ -1621,6 +1652,41 @@ mod tests {
         );
     }
 
+    /// A column PRIMARY KEY or UNIQUE is the same table constraint as
+    /// the table-level form, so pull keeps it (#265)
+    #[test]
+    fn parses_column_primary_key_and_unique() {
+        let statement = parse_one(
+            "CREATE TABLE s.t (\n\
+             id serial PRIMARY KEY,\n\
+             a text UNIQUE,\n\
+             b text CONSTRAINT b_uq UNIQUE NULLS NOT DISTINCT,\n\
+             c text CONSTRAINT t_c_key UNIQUE\n\
+             );",
+        );
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected CreateTable")
+        };
+        assert_eq!(
+            table.primary_key,
+            Some(ConstraintColumns::Columns(vec!["id".into()]))
+        );
+        assert_eq!(
+            table.unique_constraints,
+            Some(vec![
+                ConstraintColumns::Columns(vec!["a".into()]),
+                ConstraintColumns::Detailed {
+                    name: Some("b_uq".into()),
+                    columns: vec!["b".into()],
+                    include: None,
+                    nulls_not_distinct: Some(true),
+                    without_overlaps: None,
+                },
+                ConstraintColumns::Columns(vec!["c".into()]),
+            ])
+        );
+    }
+
     #[test]
     fn parses_create_index() {
         let statement = parse_one(
@@ -2512,6 +2578,19 @@ mod tests {
             "CREATE TABLE test.t (\n\
              id int,\n\
              CONSTRAINT t_pkey PRIMARY KEY (id) USING INDEX TABLESPACE fast\n\
+             );",
+        );
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected CreateTable")
+        };
+        assert_eq!(table.index_tablespace, Some("fast".into()));
+    }
+
+    #[test]
+    fn parses_column_primary_key_index_tablespace() {
+        let statement = parse_one(
+            "CREATE TABLE test.t (\n\
+             id int PRIMARY KEY USING INDEX TABLESPACE fast\n\
              );",
         );
         let Statement::CreateTable(table) = statement else {

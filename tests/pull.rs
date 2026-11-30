@@ -571,6 +571,30 @@ fn table_access_method_comes_from_a_using_clause() {
     assert!(!table.contains("access_method"), "{table}");
 }
 
+/// A 1.x build writes a column PRIMARY KEY or UNIQUE inline in the
+/// CREATE TABLE entry; pull keeps it as the table constraint (#265)
+#[test]
+fn column_primary_key_and_unique_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    fixture_archive(&archive);
+    let mut dump = libpgdump::load(&archive).expect("load archive");
+    common::add(
+        &mut dump,
+        libpgdump::ObjectType::Table,
+        "test",
+        "keyed",
+        "CREATE TABLE test.keyed (id serial PRIMARY KEY, a text UNIQUE);",
+    );
+    dump.save(&archive).expect("save archive");
+    let dest = dir.path().join("project");
+    pull_command(&archive, &dest, false);
+    let table =
+        std::fs::read_to_string(dest.join("tables/test/keyed.yaml")).unwrap();
+    assert!(table.contains("primary_key:\n- id\n"), "{table}");
+    assert!(table.contains("unique_constraints:\n- - a\n"), "{table}");
+}
+
 /// Without --resolve-create-as, pull does not connect, even when the
 /// environment names a server, and cannot tell the column types of a
 /// CREATE TABLE AS: the entry, its comment and its index go to
