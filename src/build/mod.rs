@@ -980,7 +980,7 @@ impl Builder {
                         .flatten()
                         .filter_map(|f| self.dump_id_map.get(f).copied()),
                 );
-                if default.contains("nextval(")
+                if calls_nextval(&default)
                     && let Some(key) = nextval_target(&default)
                     && let Some(&seq_id) = sequence_ids.get(&key)
                 {
@@ -4292,7 +4292,13 @@ pub(crate) fn render_default(value: &Value) -> String {
 /// unrestorable cycle.
 fn sequence_backed_default(column: &Column) -> Option<&str> {
     let default = column.default.as_ref()?.as_str()?;
-    default.contains("nextval(").then_some(default)
+    calls_nextval(default).then_some(default)
+}
+
+/// Whether `default` calls `nextval`, in any case: a 1.x project
+/// writes `NEXTVAL(...)`
+fn calls_nextval(default: &str) -> bool {
+    default.to_ascii_lowercase().contains("nextval(")
 }
 
 /// Whether CREATE TABLE leaves out the default of `column`, because a
@@ -7172,12 +7178,22 @@ mod tests {
 
     #[test]
     fn splits_sequence_backed_default_into_separate_entry() {
+        assert_splits_sequence_default(
+            "nextval('test.widgets_id_seq'::regclass)",
+        );
+        // a 1.x project writes the function in capitals
+        assert_splits_sequence_default("NEXTVAL('test.widgets_id_seq')");
+    }
+
+    /// CREATE TABLE leaves out `default`, and a DEFAULT entry that
+    /// depends on the sequence carries it
+    fn assert_splits_sequence_default(default: &str) {
         use std::path::PathBuf;
 
         use crate::models::Sequence;
 
         let mut col = column("id", "integer", true);
-        col.default = Some(json!("nextval('test.widgets_id_seq'::regclass)"));
+        col.default = Some(json!(default));
         let mut table = base_table("widgets");
         table.columns = Some(vec![col]);
         let seq = Sequence {
@@ -7229,10 +7245,10 @@ mod tests {
             .expect("a DEFAULT entry");
         let defn = default_entry.defn.clone().unwrap();
         assert!(
-            defn.contains(
+            defn.contains(&format!(
                 "ALTER TABLE ONLY test.widgets ALTER COLUMN id \
-                 SET DEFAULT nextval('test.widgets_id_seq'::regclass)"
-            ),
+                 SET DEFAULT {default}"
+            )),
             "unexpected DEFAULT defn: {defn}"
         );
         let seq_dump_id = entries
