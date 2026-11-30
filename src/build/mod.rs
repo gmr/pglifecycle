@@ -449,6 +449,12 @@
 //!      `WHEN (...)`, so `WHEN (new.a = 1) AND (new.b IS NULL)` came
 //!      back as `WHEN (new.a = 1) AND ...`, which does not parse. No
 //!      test-project trigger has a condition.
+//! 138. The body of a function or a procedure that holds `$$` renders
+//!      inside a dollar quote with a tag that the body does not hold,
+//!      `$c1$`. The Python always used `$$`, so a body with a
+//!      constant such as `$$subscribed$$` ended the quote early and did
+//!      not parse. A body without `$$` keeps `$$`. No test-project
+//!      routine holds `$$`.
 
 pub(crate) mod acls;
 mod calls;
@@ -1899,9 +1905,14 @@ impl Builder {
                 label_target,
             );
         }
+        // a body that holds `$$` gets another tag (deviation 138)
         if let Some(definition) = &d.definition {
-            let create_sql =
-                vec![format!("{} $$\n{}\n$$", create.join(" "), definition)];
+            let body = format!("\n{definition}\n");
+            let body = match body.contains("$$") {
+                true => dollar_quote(&body),
+                false => format!("$${body}$$"),
+            };
+            let create_sql = vec![format!("{} {body}", create.join(" "))];
             return self.add_item_with_targets(
                 item,
                 create_sql,
@@ -7014,6 +7025,23 @@ mod tests {
         // FUNCTION by stripping the leading DROP off this one
         // (deviation 17)
         assert_eq!(drop, "DROP FUNCTION test.bare_zero();\n");
+    }
+
+    /// A body that holds `$$`, as in `$$subscribed$$` or `$${}$$`,
+    /// gets a dollar quote that it does not contain
+    #[test]
+    fn function_body_with_dollar_quote_gets_another_tag() {
+        let mut item = zero_arg_function("quoted", None);
+        let Definition::Function(f) = &mut item.definition else {
+            unreachable!()
+        };
+        let body = "BEGIN\n  RETURN $$subscribed$$;\nEND;";
+        f.definition = Some(body.into());
+        let (create, _) = function_entry(&item);
+        assert!(
+            create.ends_with(&format!(" AS $c1$\n{body}\n$c1$;\n")),
+            "unexpected CREATE: {create}"
+        );
     }
 
     /// Render the operator that `fields` give; return its create and
