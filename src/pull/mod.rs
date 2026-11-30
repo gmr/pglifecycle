@@ -1036,6 +1036,7 @@ impl Assembly {
         self.apply_deferred_indexes();
         self.apply_deferred_defaults();
         self.apply_attached_partitions();
+        self.apply_referenced_keys();
         self.apply_default_row_security();
         self.apply_empty_argument_lists();
         self.keep_nologin_valid_until();
@@ -1267,6 +1268,37 @@ impl Assembly {
             ..child.clone()
         };
         own.has_own_partition_properties()
+    }
+
+    /// Give each foreign key that leaves out the referenced columns the
+    /// primary key of the referenced table, as PostgreSQL does. Only
+    /// hand-written SQL leaves them out, such as `q int REFERENCES t`
+    /// in a 1.x archive; pg_dump always writes them, and the project
+    /// needs them. An unqualified table is in the schema of the
+    /// referencing table.
+    fn apply_referenced_keys(&mut self) {
+        let keys: HashMap<String, Vec<String>> = self
+            .tables
+            .iter()
+            .filter_map(|t| {
+                let key = t.primary_key.as_ref()?.columns().to_vec();
+                Some((format!("{}.{}", t.schema, t.name), key))
+            })
+            .collect();
+        for table in &mut self.tables {
+            let fks = table.foreign_keys.iter_mut().flatten();
+            for fk in fks.filter(|fk| fk.references.columns.is_empty()) {
+                let name = &fk.references.name;
+                let name = if name.contains('.') {
+                    name.clone()
+                } else {
+                    format!("{}.{name}", table.schema)
+                };
+                if let Some(key) = keys.get(&name) {
+                    fk.references.columns = key.clone();
+                }
+            }
+        }
     }
 
     /// Record row security as disabled on each table that has none, so
