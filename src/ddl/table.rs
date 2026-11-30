@@ -19,13 +19,13 @@ use crate::models::{
 };
 use crate::utils::{is_generated_name, quote_ident};
 
-/// CREATE TABLE → Table (columns + inline constraints), or a
-/// `PARTITION OF` child, returned as [`Statement::CreateTablePartition`]
-/// so the pull assembly can fold it into its parent's `partitions`
+/// CREATE TABLE → Table (columns + inline constraints). A `PARTITION
+/// OF` child is the same table plus an [`Statement::AttachPartition`],
+/// the form pg_dump writes, so the pull assembly handles both alike
 pub(crate) fn create_table(
     node: &Node,
     src: &str,
-) -> Result<Statement, String> {
+) -> Result<Vec<Statement>, String> {
     // two variants carry a second qualified_name: `PARTITION OF parent`
     // (handled below) and inline `REFERENCES` (nested inside a column
     // constraint, so it never surfaces as a *direct* child); find_all
@@ -36,10 +36,11 @@ pub(crate) fn create_table(
         Some(n) => qualified_name(n, src)?,
         None => return Err(String::from("CREATE TABLE without a name")),
     };
-    // `PARTITION OF parent FOR VALUES ...` — a partition child, not a
-    // standalone table. The kw_partition + kw_of combination is unique
-    // to this form (PARTITION BY uses kw_partition + kw_by instead)
-    if node.has("kw_partition") && node.has("kw_of") {
+    // `PARTITION OF parent FOR VALUES ...`. The kw_partition + kw_of
+    // combination is unique to this form (PARTITION BY uses
+    // kw_partition + kw_by instead)
+    let partition_of = node.has("kw_partition") && node.has("kw_of");
+    let attach = if partition_of {
         let parent = match names.get(1) {
             Some(n) => qualified_name(n, src)?,
             None => {
@@ -53,11 +54,11 @@ pub(crate) fn create_table(
                 String::from("PARTITION OF without a FOR VALUES clause")
             })?;
         let bound = partition_bound(&bound, src);
-        return Ok(Statement::CreateTablePartition {
+        Some(Statement::AttachPartition {
             parent,
             partition: TablePartition {
-                name: name.name,
-                schema: name.schema.unwrap_or_default(),
+                name: name.name.clone(),
+                schema: name.schema.clone().unwrap_or_default(),
                 default: bound.default,
                 for_values_in: bound.for_values_in,
                 for_values_from: bound.for_values_from,
@@ -67,8 +68,10 @@ pub(crate) fn create_table(
                 comment: None,
                 security_labels: None,
             },
-        });
-    }
+        })
+    } else {
+        None
+    };
     let mut table = Table {
         name: name.name,
         schema: name.schema.unwrap_or_default(),
@@ -78,8 +81,7 @@ pub(crate) fn create_table(
         // `CREATE TABLE name OF typename` — direct child only, since
         // `any_name` also appears nested inside Typename for other
         // CreateStmt forms
-        from_type: node
-            .has("kw_of")
+        from_type: (node.has("kw_of") && !partition_of)
             .then(|| {
                 node.child_of_kind("any_name").map(|n| {
                     let of_type = any_name(&n, src);
@@ -135,7 +137,11 @@ pub(crate) fn create_table(
     let mut columns = Vec::new();
     for element in node.find_all("TableElement") {
         if let Some(column_def) = element.child_of_kind("columnDef") {
-            columns.push(column(&column_def, src));
+            columns.push(column_with_named_check(
+                &column_def,
+                src,
+                &mut table,
+            ));
         } else if let Some(constraint) =
             element.child_of_kind("TableConstraint")
         {
@@ -163,7 +169,11 @@ pub(crate) fn create_table(
     // constraints, are legal here)
     for element in node.find_all("TypedTableElement") {
         if let Some(column_options) = element.child_of_kind("columnOptions") {
-            columns.push(column(&column_options, src));
+            columns.push(column_with_named_check(
+                &column_options,
+                src,
+                &mut table,
+            ));
         } else if let Some(constraint) =
             element.child_of_kind("TableConstraint")
         {
@@ -185,7 +195,9 @@ pub(crate) fn create_table(
     }
     drop_generated_not_null_names(&mut table);
     table.parents = inherits(node, src);
-    Ok(Statement::CreateTable(Box::new(table)))
+    let mut statements = vec![Statement::CreateTable(Box::new(table))];
+    statements.extend(attach);
+    Ok(statements)
 }
 
 /// Drop each column's NOT NULL name when it is the one PostgreSQL
@@ -242,6 +254,47 @@ pub(crate) fn inherits(node: &Node, src: &str) -> Option<Vec<String>> {
         })
         .collect();
     (!parents.is_empty()).then_some(parents)
+}
+
+/// The column of `node`, with a CHECK that has a name moved to the
+/// CHECKs of `table`. The column model has no name for its CHECK, and
+/// PostgreSQL keeps a column CHECK as a CHECK of the table. The name
+/// is necessary: a CHECK of a partition merges with the CHECK of the
+/// parent that has the same name.
+fn column_with_named_check(
+    node: &Node,
+    src: &str,
+    table: &mut Table,
+) -> Column {
+    let mut column = column(node, src);
+    // the column keeps the last CHECK that has no name, as column()
+    // does; a CHECK with a name goes to the table
+    column.check_constraint = None;
+    for qual in node.find_all("ColConstraint") {
+        let Some(elem) = qual.child_of_kind("ColConstraintElem") else {
+            continue;
+        };
+        if elem.child_of_kind("kw_check").is_none() {
+            continue;
+        }
+        let Some(expr) = elem.child_of_kind("a_expr") else {
+            continue;
+        };
+        let expression = expr.text(src).to_string();
+        match qual.child_of_kind("name") {
+            Some(name) => table
+                .check_constraints
+                .get_or_insert_default()
+                .push(CheckConstraint {
+                    name: unquote(name.text(src)),
+                    expression,
+                    enforced: None,
+                    not_valid: None,
+                }),
+            None => column.check_constraint = Some(expression),
+        }
+    }
+    column
 }
 
 pub(crate) fn column(node: &Node, src: &str) -> Column {
@@ -1416,6 +1469,22 @@ mod tests {
     use super::*;
     use crate::ddl::Parser;
 
+    /// The CREATE TABLE and ATTACH PARTITION of a PARTITION OF child
+    fn parse_partition_of(
+        sql: &str,
+    ) -> (Table, QualifiedName, TablePartition) {
+        let mut parser = Parser::new().unwrap();
+        let statements = parser.parse(sql).unwrap();
+        let [
+            Statement::CreateTable(table),
+            Statement::AttachPartition { parent, partition },
+        ] = <[Statement; 2]>::try_from(statements).unwrap()
+        else {
+            panic!("expected CreateTable and AttachPartition")
+        };
+        (*table, parent, partition)
+    }
+
     fn parse_one(sql: &str) -> Statement {
         let mut parser = Parser::new().unwrap();
         let mut statements = parser.parse(sql).unwrap();
@@ -2081,6 +2150,22 @@ mod tests {
     }
 
     #[test]
+    fn a_named_column_check_keeps_the_unnamed_check() {
+        let Statement::CreateTable(table) = parse_one(
+            "CREATE TABLE s.t (a integer CONSTRAINT upper_bound \
+             CHECK (a < 10) CHECK (a > 0));",
+        ) else {
+            panic!("expected CreateTable")
+        };
+        let columns = table.columns.unwrap();
+        assert_eq!(columns[0].check_constraint.as_deref(), Some("a > 0"));
+        let checks = table.check_constraints.unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].name, "upper_bound");
+        assert_eq!(checks[0].expression, "a < 10");
+    }
+
+    #[test]
     fn parses_alter_table_multiple_constraints() {
         let mut parser = Parser::new().unwrap();
         let statements = parser
@@ -2229,14 +2314,15 @@ mod tests {
 
     #[test]
     fn parses_partition_of() {
-        let statement = parse_one(
+        let (table, parent, partition) = parse_partition_of(
             "CREATE TABLE test.events_2024 PARTITION OF test.events \
-             FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');",
+             FOR VALUES FROM ('2024-01-01') TO ('2025-01-01') \
+             WITH (fillfactor=90) TABLESPACE fast;",
         );
-        let Statement::CreateTablePartition { parent, partition } = statement
-        else {
-            panic!("expected CreateTablePartition")
-        };
+        assert_eq!(table.name, "events_2024");
+        assert_eq!(table.from_type, None);
+        assert!(table.storage_parameters.is_some());
+        assert_eq!(table.tablespace.as_deref(), Some("fast"));
         assert_eq!(parent.to_string(), "test.events");
         assert_eq!(partition.schema, "test");
         assert_eq!(partition.name, "events_2024");
@@ -2316,28 +2402,20 @@ mod tests {
 
     #[test]
     fn parses_partition_of_multicolumn_bounds() {
-        let statement = parse_one(
+        let (_, _, partition) = parse_partition_of(
             "CREATE TABLE test.events_2024 PARTITION OF test.events \
              FOR VALUES FROM (2020, 1) TO (2021, 1);",
         );
-        let Statement::CreateTablePartition { partition, .. } = statement
-        else {
-            panic!("expected CreateTablePartition")
-        };
         assert_eq!(partition.for_values_from, Some(json!([2020, 1])));
         assert_eq!(partition.for_values_to, Some(json!([2021, 1])));
     }
 
     #[test]
     fn parses_partition_of_default() {
-        let statement = parse_one(
+        let (_, _, partition) = parse_partition_of(
             "CREATE TABLE test.events_default PARTITION OF test.events \
              DEFAULT;",
         );
-        let Statement::CreateTablePartition { partition, .. } = statement
-        else {
-            panic!("expected CreateTablePartition")
-        };
         assert_eq!(partition.default, Some(true));
     }
 
