@@ -484,7 +484,11 @@ fn dispatch(node: &Node, src: &str) -> Result<Vec<Statement>, String> {
         "RevokeStmt" => Ok(vec![acl::grant(node, src, true)?]),
         "GrantRoleStmt" => Ok(vec![acl::grant_role(node, src, false)?]),
         "RevokeRoleStmt" => Ok(vec![acl::grant_role(node, src, true)?]),
-        "CreateRoleStmt" | "AlterRoleStmt" => Ok(vec![acl::role(node, src)?]),
+        "CreateRoleStmt" | "CreateUserStmt" | "CreateGroupStmt"
+        | "AlterRoleStmt" => Ok(vec![acl::role(node, src)?]),
+        // A 1.x build writes DROP ROLE / USER / GROUP IF EXISTS before
+        // each CREATE. It holds no state for the model.
+        "DropRoleStmt" => Ok(Vec::new()),
         "AlterRoleSetStmt" => Ok(vec![acl::role_setting(node, src)?]),
         "AlterDatabaseSetStmt" => Ok(vec![acl::database_setting(node, src)?]),
         "AlterDatabaseStmt" => Ok(vec![acl::database_properties(node, src)]),

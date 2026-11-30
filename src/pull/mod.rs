@@ -84,6 +84,9 @@ pub const MODELED_DESCS: &[libpgdump::ObjectType] = {
         OT::SecurityLabel,
         OT::Acl,
         OT::DatabaseProperties,
+        OT::Role,
+        OT::User,
+        OT::Group,
     ]
 };
 
@@ -5123,6 +5126,89 @@ mod tests {
         assert!(user.contains("comment: application role"));
         let role = files.get(Path::new("roles/readonly.yaml")).unwrap();
         assert!(role.contains("comment: read-only role"));
+    }
+
+    /// A 1.x build writes each role statement as its own USER, ROLE or
+    /// GROUP archive entry, a DROP ... IF EXISTS entry before each
+    /// CREATE, and role memberships as ACL entries. pull models all of
+    /// them, as it does the same statements of a pg_dumpall dump.
+    #[test]
+    fn archive_role_entries_are_modeled() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::User, "", "app", "DROP USER IF EXISTS app;");
+        add(
+            &mut dump,
+            OT::User,
+            "",
+            "app",
+            "CREATE USER app WITH NOSUPERUSER CONNECTION LIMIT 5 \
+             ENCRYPTED PASSWORD $$md5abc$$;",
+        );
+        add(
+            &mut dump,
+            OT::Group,
+            "",
+            "staff",
+            "DROP GROUP IF EXISTS staff;",
+        );
+        add(
+            &mut dump,
+            OT::Group,
+            "",
+            "staff",
+            "CREATE GROUP staff WITH NOLOGIN;",
+        );
+        add(&mut dump, OT::Role, "", "ro", "DROP ROLE IF EXISTS ro;");
+        add(
+            &mut dump,
+            OT::Role,
+            "",
+            "ro",
+            "CREATE ROLE ro WITH NOLOGIN;",
+        );
+        add(
+            &mut dump,
+            OT::Role,
+            "",
+            "app",
+            "ALTER ROLE app SET statement_timeout TO $$30s$$;",
+        );
+        add(&mut dump, OT::Acl, "", "staff", "GRANT staff TO app;");
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let app = &assembly.roles["app"];
+        assert!(app.created);
+        // CREATE USER implies LOGIN, so app is a user
+        assert_eq!(classify_role("app", app), Some(RoleKind::User));
+        assert_eq!(app.options.connection_limit, Some(5));
+        assert_eq!(app.password.as_deref(), Some("md5abc"));
+        assert_eq!(app.settings["statement_timeout"], "30s");
+        assert_eq!(app.grants.roles[0].role(), "staff");
+        for name in ["staff", "ro"] {
+            let role = &assembly.roles[name];
+            assert!(role.created);
+            assert_eq!(classify_role(name, role), Some(RoleKind::Role));
+        }
+
+        // as from pg_dumpall, the hash is a secret that only
+        // --include-password-hashes writes to the project
+        use clap::Parser;
+        let render = |extra: &[&str]| {
+            let mut argv = vec!["pglifecycle", "pull", "--dump", "x", "p"];
+            argv.extend(extra);
+            let cli::Action::Pull(args) =
+                cli::Cli::try_parse_from(argv).unwrap().action
+            else {
+                unreachable!()
+            };
+            writer::render(&assembly, &args).unwrap()
+                [Path::new("users/app.yaml")]
+            .clone()
+        };
+        assert!(!render(&[]).contains("md5abc"));
+        assert!(render(&["--include-password-hashes"]).contains("md5abc"));
     }
 
     /// LOGIN roles become users, NOLOGIN roles stay roles, and reserved

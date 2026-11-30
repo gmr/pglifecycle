@@ -187,7 +187,9 @@ fn membership_options(text: &str) -> MembershipGrant {
     grant
 }
 
-/// CREATE ROLE / ALTER ROLE ... [WITH] options
+/// CREATE ROLE / USER / GROUP and ALTER ROLE ... [WITH] options.
+/// CREATE USER is CREATE ROLE with LOGIN as the default, and CREATE
+/// GROUP is CREATE ROLE.
 pub(crate) fn role(node: &Node, src: &str) -> Result<Statement, String> {
     let name = node
         .find("RoleSpec")
@@ -200,10 +202,13 @@ pub(crate) fn role(node: &Node, src: &str) -> Result<Statement, String> {
     for elem in node.find_all("AlterOptRoleElem") {
         role_option(&elem, src, &mut def);
     }
-    Ok(if node.kind() == "CreateRoleStmt" {
-        Statement::CreateRole(def)
-    } else {
+    if node.kind() == "CreateUserStmt" {
+        def.options.login.get_or_insert(true);
+    }
+    Ok(if node.kind() == "AlterRoleStmt" {
         Statement::AlterRole(def)
+    } else {
+        Statement::CreateRole(def)
     })
 }
 

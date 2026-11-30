@@ -472,7 +472,12 @@ impl Writer {
                     comment: state.comment.clone(),
                     security_labels: state.security_labels.clone(),
                     environments: None,
-                    password: state.password.clone(),
+                    // pg_dumpall omits the hash without the option, but
+                    // the USER entries of a 1.x archive keep it
+                    password: state
+                        .password
+                        .clone()
+                        .filter(|_| self.include_password_hashes),
                     valid_until: state.valid_until.clone(),
                     grants: state.grants.to_acls(),
                     revocations: state.revocations.to_acls(),
