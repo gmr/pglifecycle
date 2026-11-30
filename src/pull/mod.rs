@@ -739,6 +739,10 @@ pub struct Assembly {
     /// each child is folded into its parent's `partitions` and its
     /// standalone table is removed
     attached_partitions: Vec<(QualifiedName, models::TablePartition)>,
+    /// The columns that each `PARTITION OF` child, by (schema, name),
+    /// got from its parent (see [`partition_columns`]), before the
+    /// child's own column options were applied
+    inherited_columns: HashMap<(String, String), Vec<models::Column>>,
     /// (schema, name) -> index into `tables`, kept in sync as tables
     /// are ingested so index/constraint/trigger/comment merges are
     /// O(1) instead of a linear scan per lookup
@@ -1037,10 +1041,11 @@ impl Assembly {
         if attaches.is_empty() {
             return;
         }
+        for (parent, partition) in &attaches {
+            self.inherit_partition_columns(parent, partition);
+        }
         let mut removed = std::collections::HashSet::new();
         let mut folds = Vec::with_capacity(attaches.len());
-        // kept PARTITION OF children, which have no columns yet
-        let mut bare = Vec::new();
         for (parent, mut partition) in attaches {
             let key = (partition.schema.clone(), partition.name.clone());
             match self.table_index.get(&key).and_then(|&i| self.tables.get(i))
@@ -1048,11 +1053,8 @@ impl Assembly {
                 // a partition with properties of its own stays a table,
                 // attached to its parent; one without folds into the
                 // parent's partitions, modeled by its bounds
-                Some(child) if child.has_own_partition_properties() => {
+                Some(child) if self.has_own_properties(child, &key) => {
                     partition.attached = Some(true);
-                    if child.columns.is_none() {
-                        bare.push((key, parent.clone()));
-                    }
                 }
                 Some(child) => {
                     if partition.comment.is_none() {
@@ -1077,14 +1079,6 @@ impl Assembly {
             !removed.contains(&(t.schema.clone(), t.name.clone()))
         });
         self.rebuild_table_index();
-        for (key, parent) in bare {
-            let columns = self.find_table(&parent).and_then(|p| {
-                p.columns.as_ref().map(|c| partition_columns(c))
-            });
-            if let Some(&i) = self.table_index.get(&key) {
-                self.tables[i].columns = columns;
-            }
-        }
         for (parent, partition) in folds {
             match self.find_table(&parent) {
                 Some(table) => {
@@ -1095,6 +1089,71 @@ impl Assembly {
                 }
             }
         }
+    }
+
+    /// Give a `PARTITION OF` child of `parent` the columns that
+    /// PostgreSQL makes in it from the parent. The child declares only
+    /// the columns it changes (`col WITH OPTIONS ...`), with no type;
+    /// those options apply to the inherited column. Nothing happens to
+    /// a child that has typed columns of its own (pg_dump's CREATE
+    /// TABLE and ATTACH form), or when the parent is not ingested yet.
+    fn inherit_partition_columns(
+        &mut self,
+        parent: &QualifiedName,
+        partition: &models::TablePartition,
+    ) {
+        let key = (partition.schema.clone(), partition.name.clone());
+        if self.inherited_columns.contains_key(&key) {
+            return;
+        }
+        let Some(inherited) = self
+            .find_table(parent)
+            .and_then(|p| p.columns.as_deref())
+            .map(partition_columns)
+        else {
+            return;
+        };
+        let Some(child) = self
+            .table_index
+            .get(&key)
+            .and_then(|&i| self.tables.get_mut(i))
+        else {
+            return;
+        };
+        let columns = child.columns.take().unwrap_or_default();
+        if columns.iter().any(|c| !c.data_type.is_empty()) {
+            child.columns = Some(columns);
+            return;
+        }
+        child.columns = Some(
+            inherited
+                .iter()
+                .map(|c| match columns.iter().find(|o| o.name == c.name) {
+                    Some(options) => with_column_options(c, options),
+                    None => c.clone(),
+                })
+                .collect(),
+        );
+        self.inherited_columns.insert(key, inherited);
+    }
+
+    /// Whether `child`, a partition, has properties of its own (see
+    /// [`models::Table::has_own_partition_properties`]). A column that
+    /// a `PARTITION OF` child got from its parent without change is
+    /// not one of them.
+    fn has_own_properties(
+        &self,
+        child: &models::Table,
+        key: &(String, String),
+    ) -> bool {
+        let Some(inherited) = self.inherited_columns.get(key) else {
+            return child.has_own_partition_properties();
+        };
+        let mut own = child.clone();
+        if let Some(columns) = own.columns.as_mut() {
+            columns.retain(|c| !inherited.contains(c));
+        }
+        own.has_own_partition_properties()
     }
 
     /// Record row security as disabled on each table that has none, so
@@ -1219,6 +1278,10 @@ impl Assembly {
                 self.tables.push(*table);
             }
             Statement::AttachPartition { parent, partition } => {
+                // now, so that a COMMENT ON COLUMN that follows finds
+                // the column; the fold after the entry loop does it
+                // again for a parent that comes later
+                self.inherit_partition_columns(&parent, &partition);
                 self.attached_partitions.push((parent, partition));
             }
             Statement::CreateSequence(mut sequence) => {
@@ -3241,17 +3304,15 @@ fn cancel_revokes(statements: Vec<Statement>) -> Vec<Statement> {
 }
 
 /// The columns that CREATE TABLE ... PARTITION OF makes in a partition
-/// from its parent: the name, type, NOT NULL, collation, default and
-/// generation expression. The other column properties stay with the
-/// parent.
+/// from its parent: the name, type, NOT NULL, collation, default,
+/// generation expression, storage and compression. The other column
+/// properties stay with the parent.
 fn partition_columns(parent: &[models::Column]) -> Vec<models::Column> {
     parent
         .iter()
         .map(|c| models::Column {
             not_null_constraint: None,
             check_constraint: None,
-            storage: None,
-            compression: None,
             statistics: None,
             options: None,
             comment: None,
@@ -3259,6 +3320,32 @@ fn partition_columns(parent: &[models::Column]) -> Vec<models::Column> {
             ..c.clone()
         })
         .collect()
+}
+
+/// The `inherited` column of a partition with the column options that
+/// CREATE TABLE ... PARTITION OF gives for it (`col WITH OPTIONS ...`)
+fn with_column_options(
+    inherited: &models::Column,
+    options: &models::Column,
+) -> models::Column {
+    let mut column = options.clone();
+    column.data_type.clone_from(&inherited.data_type);
+    macro_rules! inherit {
+        ($($field:ident),+) => {
+            $(if column.$field.is_none() {
+                column.$field.clone_from(&inherited.$field);
+            })+
+        };
+    }
+    inherit!(
+        nullable,
+        default,
+        collation,
+        generated,
+        storage,
+        compression
+    );
+    column
 }
 
 /// Set a table column's default expression. A column the table does
@@ -4852,6 +4939,81 @@ mod tests {
         assert_eq!(partitions[1].attached, None);
         assert_eq!(partitions[1].default, Some(true));
         assert_eq!(partitions[1].comment.as_deref(), Some("Other events"));
+    }
+
+    #[test]
+    fn partition_of_children_get_all_parent_columns() {
+        // a column option on a PARTITION OF child changes the inherited
+        // column, and a COMMENT ON COLUMN that follows the child finds
+        // an inherited column
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "p",
+            "CREATE TABLE test.p (id integer NOT NULL, note text) \
+             PARTITION BY LIST (id);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "c",
+            "CREATE TABLE test.c PARTITION OF test.p \
+             (id WITH OPTIONS DEFAULT 7) DEFAULT;",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "d",
+            "CREATE TABLE test.d PARTITION OF test.p FOR VALUES IN (1);",
+        );
+        add(
+            &mut dump,
+            OT::Comment,
+            "test",
+            "COLUMN d.note",
+            "COMMENT ON COLUMN test.d.note IS 'A note';",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let names: Vec<_> =
+            assembly.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["p", "c", "d"]);
+        let columns = |i: usize| -> Vec<_> {
+            assembly.tables[i]
+                .columns
+                .iter()
+                .flatten()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.data_type.clone(),
+                        c.default.clone(),
+                        c.comment.clone(),
+                    )
+                })
+                .collect()
+        };
+        let text = |s: &str| String::from(s);
+        assert_eq!(
+            columns(1),
+            [
+                (text("id"), text("integer"), Some(json!("7")), None),
+                (text("note"), text("text"), None, None),
+            ]
+        );
+        assert_eq!(
+            columns(2),
+            [
+                (text("id"), text("integer"), None, None),
+                (text("note"), text("text"), None, Some(text("A note"))),
+            ]
+        );
     }
 
     #[test]
