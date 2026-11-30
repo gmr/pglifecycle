@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::alter::names;
+use super::alter::{names, sequence_width};
 use crate::build;
 use crate::constants::ObjectType;
 use crate::models::{Definition, Item, Sequence};
@@ -103,6 +103,9 @@ pub(crate) fn expand(
         .collect();
     let mut next = project.inventory.len();
     let mut added = Vec::new();
+    // the integer type of each serial column, by the project sequence
+    // that the column owns
+    let mut widths: BTreeMap<(String, String), &str> = BTreeMap::new();
     for item in &mut project.inventory {
         let Definition::Table(table) = &mut item.definition else {
             continue;
@@ -184,6 +187,8 @@ pub(crate) fn expand(
                 // column
                 None => match listed_owned.get(&owner) {
                     Some((schema, name)) => {
+                        widths
+                            .insert((schema.clone(), name.clone()), data_type);
                         column.data_type = data_type.to_string();
                         column.nullable = Some(false);
                         column.default =
@@ -216,7 +221,8 @@ pub(crate) fn expand(
                 }
                 _ => nextval(&schema, &name),
             }));
-            if !listed.insert(target) {
+            if !listed.insert(target.clone()) {
+                widths.insert(target, data_type);
                 continue;
             }
             added.push(Item {
@@ -248,9 +254,36 @@ pub(crate) fn expand(
             next += 1;
         }
     }
+    widen(project, &widths);
     let ids = added.iter().map(|item| item.id).collect();
     project.inventory.extend(added);
     ids
+}
+
+/// Widen each project sequence of `widths` that is narrower than the
+/// type of its serial column, thus nextval() can give each value of the
+/// column. A MAXVALUE that is the maximum of the old type becomes the
+/// maximum of the new type, as ALTER SEQUENCE ... AS does.
+fn widen(project: &mut Project, widths: &BTreeMap<(String, String), &str>) {
+    for item in &mut project.inventory {
+        let Definition::Sequence(sequence) = &mut item.definition else {
+            continue;
+        };
+        let key = (sequence.schema.clone(), sequence.name.clone());
+        let Some(&data_type) = widths.get(&key) else {
+            continue;
+        };
+        let old = sequence_width(sequence.data_type.as_deref());
+        if old >= sequence_width(Some(data_type)) {
+            continue;
+        }
+        if sequence.max_value == Some(i64::MAX >> (64 - 8 * u32::from(old))) {
+            sequence.max_value = None;
+        }
+        // pg_dump writes no AS for bigint
+        sequence.data_type =
+            (data_type != "bigint").then(|| data_type.to_string());
+    }
 }
 
 /// The default that calls nextval() of the sequence `schema.name`
@@ -653,6 +686,58 @@ mod tests {
             serde_json::json!([
                 {"name": "s", "data_type": "bigint", "nullable": false},
             ])
+        );
+    }
+
+    /// A serial column that is wider than the sequence of the project
+    /// that it owns widens the sequence, thus nextval() can give each
+    /// value of the column. A MAXVALUE that is the maximum of the old
+    /// type is removed, thus PostgreSQL uses the maximum of the new
+    /// type. A sequence that is wide enough does not change.
+    #[test]
+    fn listed_sequence_widens_to_the_serial_type() {
+        let mut assembly = database();
+        assembly.tables[0].columns.as_mut().unwrap()[0].data_type =
+            String::from("smallint");
+        assembly.sequences[0].data_type = Some(String::from("smallint"));
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [
+                    {"name": "id", "data_type": "serial"},
+                    {"name": "b", "data_type": "smallserial"},
+                ],
+            })],
+            vec![
+                serde_json::json!({
+                    "name": "t_id_seq1", "schema": "test", "owner": "o",
+                    "data_type": "smallint", "max_value": 32767,
+                    "owned_by": "test.t.id",
+                }),
+                serde_json::json!({
+                    "name": "t_b_seq", "schema": "test", "owner": "o",
+                    "owned_by": "test.t.b",
+                }),
+            ],
+        );
+        let implied = expand(&mut project, &assembly);
+        assert!(implied.is_empty());
+        let sequences: Vec<Value> = project.inventory[1..]
+            .iter()
+            .map(|item| serde_json::to_value(&item.definition).unwrap())
+            .collect();
+        assert_eq!(
+            sequences,
+            vec![
+                serde_json::json!({
+                    "name": "t_id_seq1", "schema": "test", "owner": "o",
+                    "data_type": "integer", "owned_by": "test.t.id",
+                }),
+                serde_json::json!({
+                    "name": "t_b_seq", "schema": "test", "owner": "o",
+                    "owned_by": "test.t.b",
+                }),
+            ]
         );
     }
 }

@@ -533,3 +533,67 @@ fn table_acl_without_a_dependency_does_not_match_a_routine() {
         "unexpected withheld privilege change in:\n{script}"
     );
 }
+
+/// A smallserial column of the database that becomes serial in the
+/// project widens the column and the sequence that it owns, thus
+/// nextval() can give the values past the smallint range (#244)
+#[test]
+fn wider_serial_widens_its_owned_sequence() {
+    use libpgdump::ObjectType as OT;
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("smallserial.dump");
+    let mut dump = libpgdump::new("s244", "UTF8", "18.0").unwrap();
+    for (desc, namespace, tag, defn) in [
+        (OT::Schema, "", "test", "CREATE SCHEMA test;"),
+        (
+            OT::Table,
+            "test",
+            "t",
+            "CREATE TABLE test.t (\n    id smallint NOT NULL\n);",
+        ),
+        (
+            OT::Sequence,
+            "test",
+            "t_id_seq",
+            "CREATE SEQUENCE test.t_id_seq AS smallint START WITH 1 \
+             INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;",
+        ),
+        (
+            OT::SequenceOwnedBy,
+            "test",
+            "t_id_seq",
+            "ALTER SEQUENCE test.t_id_seq OWNED BY test.t.id;",
+        ),
+        (
+            OT::Default,
+            "test",
+            "t id",
+            "ALTER TABLE ONLY test.t ALTER COLUMN id SET DEFAULT \
+             nextval('test.t_id_seq'::regclass);",
+        ),
+    ] {
+        common::add(&mut dump, desc, namespace, tag, defn);
+    }
+    dump.save(&archive).unwrap();
+    let project = dir.path().join("project");
+    pull_project(&archive, &project);
+    let table = project.join("tables/test/t.yaml");
+    let yaml = std::fs::read_to_string(&table).unwrap();
+    assert!(yaml.contains("data_type: smallint"), "{yaml}");
+    std::fs::write(
+        &table,
+        yaml.replace("data_type: smallint", "data_type: serial"),
+    )
+    .unwrap();
+
+    let script = deploy_script(&project, &archive, &["--allow-drop"]);
+
+    assert!(
+        script.contains("ALTER TABLE test.t ALTER COLUMN id TYPE integer;"),
+        "missing column widening in:\n{script}"
+    );
+    assert!(
+        script.contains("ALTER SEQUENCE test.t_id_seq AS integer;"),
+        "missing sequence widening in:\n{script}"
+    );
+}

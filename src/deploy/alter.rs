@@ -2376,7 +2376,7 @@ fn triggers(
 
 /// The size in bytes of a sequence type. A sequence with no type is a
 /// bigint sequence.
-fn sequence_width(data_type: Option<&str>) -> u8 {
+pub(crate) fn sequence_width(data_type: Option<&str>) -> u8 {
     match data_type.map(names::name).as_deref() {
         Some("smallint" | "int2") => 2,
         Some("integer" | "int" | "int4") => 4,
