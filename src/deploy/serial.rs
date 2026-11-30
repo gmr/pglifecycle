@@ -254,7 +254,7 @@ pub(crate) fn expand(
             next += 1;
         }
     }
-    widen(project, &widths);
+    widen(project, &widths, &assembly.sequences);
     let ids = added.iter().map(|item| item.id).collect();
     project.inventory.extend(added);
     ids
@@ -266,7 +266,14 @@ pub(crate) fn expand(
 /// maximum of the new type, as ALTER SEQUENCE ... AS does. An ascending
 /// sequence keeps no MAXVALUE, because its default is that maximum. A
 /// descending sequence keeps the maximum, because its default is -1.
-fn widen(project: &mut Project, widths: &BTreeMap<(String, String), &str>) {
+/// When the project sequence has no INCREMENT, deploy keeps the
+/// increment of the database sequence, thus that increment sets the
+/// direction.
+fn widen(
+    project: &mut Project,
+    widths: &BTreeMap<(String, String), &str>,
+    database: &[Sequence],
+) {
     let max = |width: u8| i64::MAX >> (64 - 8 * u32::from(width));
     for item in &mut project.inventory {
         let Definition::Sequence(sequence) = &mut item.definition else {
@@ -282,8 +289,19 @@ fn widen(project: &mut Project, widths: &BTreeMap<(String, String), &str>) {
             continue;
         }
         if sequence.max_value == Some(max(old)) {
-            sequence.max_value =
-                (sequence.increment_by.unwrap_or(1) < 0).then(|| max(new));
+            let increment = sequence
+                .increment_by
+                .or_else(|| {
+                    database
+                        .iter()
+                        .find(|s| {
+                            s.schema == sequence.schema
+                                && s.name == sequence.name
+                        })
+                        .and_then(|s| s.increment_by)
+                })
+                .unwrap_or(1);
+            sequence.max_value = (increment < 0).then(|| max(new));
         }
         // pg_dump writes no AS for bigint
         sequence.data_type =
@@ -774,6 +792,36 @@ mod tests {
         };
         assert_eq!(sequence.data_type.as_deref(), Some("integer"));
         assert_eq!(sequence.min_value, Some(1));
+        assert_eq!(sequence.max_value, Some(i64::from(i32::MAX)));
+    }
+
+    /// A project sequence without INCREMENT keeps the increment of the
+    /// database sequence, thus a descending database sequence keeps the
+    /// maximum of the new type too.
+    #[test]
+    fn database_increment_sets_the_direction_of_a_widened_sequence() {
+        let mut assembly = database();
+        assembly.tables[0].columns.as_mut().unwrap()[0].data_type =
+            String::from("smallint");
+        assembly.sequences[0].data_type = Some(String::from("smallint"));
+        assembly.sequences[0].increment_by = Some(-1);
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "id", "data_type": "serial"}],
+            })],
+            vec![serde_json::json!({
+                "name": "t_id_seq1", "schema": "test", "owner": "o",
+                "data_type": "smallint", "min_value": 1,
+                "max_value": 32767, "owned_by": "test.t.id",
+            })],
+        );
+        expand(&mut project, &assembly);
+        let Definition::Sequence(sequence) = &project.inventory[1].definition
+        else {
+            unreachable!()
+        };
+        assert_eq!(sequence.data_type.as_deref(), Some("integer"));
         assert_eq!(sequence.max_value, Some(i64::from(i32::MAX)));
     }
 }
