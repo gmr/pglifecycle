@@ -9,6 +9,7 @@ rust-version = "1.96"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+csv = "1.4.0"
 ctrlc = "3.5.2"
 include_dir = "0.7.4"
 indicatif = "0.18.4"
