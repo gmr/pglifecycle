@@ -436,10 +436,23 @@ pub(crate) fn plan(
         })
         .collect();
     let mut snapshot_items: HashMap<i32, usize> = HashMap::new();
+    // the routine items by the schema and tag of their entry. An ACL
+    // entry of a 1.x archive depends only on its grantee roles, not on
+    // its routine, but it has the tag and the schema of the routine
+    let mut routines: HashMap<(Option<&str>, &str), usize> = HashMap::new();
     let mut db_owners: HashMap<usize, String> = HashMap::new();
     for entry in snapshot.entries() {
         if let Some(id) = super::entry_key(entry).and_then(|k| keys.get(&k)) {
             snapshot_items.insert(entry.dump_id, *id);
+            if matches!(
+                entry.desc,
+                libpgdump::ObjectType::Function
+                    | libpgdump::ObjectType::Procedure
+                    | libpgdump::ObjectType::Aggregate
+            ) && let Some(tag) = entry.tag.as_deref()
+            {
+                routines.insert((entry.namespace.as_deref(), tag), *id);
+            }
             if let Some(owner) = entry.owner.as_deref()
                 && !owner.is_empty()
             {
@@ -514,11 +527,22 @@ pub(crate) fn plan(
             .dependencies
             .iter()
             .find_map(|dep| snapshot_items.get(dep).copied());
-        let Some((target, side)) =
+        let Some((mut target, side)) =
             side(&mut parser, entry, item, &mut skipped)
         else {
             continue;
         };
+        // only a routine ACL finds its item by the tag, as a table can
+        // have the same tag as a routine
+        let item = item.or_else(|| {
+            let Target::Name(Kind::Function, _) = target else {
+                return None;
+            };
+            let tag = entry.tag.as_deref()?;
+            let id = *routines.get(&(entry.namespace.as_deref(), tag))?;
+            target = Target::Item(id);
+            Some(id)
+        });
         // pg_dump writes no entry for a function of an extension, thus
         // its ACL entry has no item, and it depends on no entry. As in
         // build, the item is the only extension of its schema

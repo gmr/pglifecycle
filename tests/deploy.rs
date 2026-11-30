@@ -413,3 +413,123 @@ fn security_labels_are_managed_only_when_given() {
         "in:\n{script}"
     );
 }
+
+/// Write a 1.x archive with the function `s.f()`. A 1.x archive gives
+/// a function ACL entry the tag of its function, and the entry depends
+/// only on its grantee roles, not on the function. With `table`, the
+/// archive also has the table `s."f()"`, whose ACL entry has the same
+/// schema and tag as the function ACL entry
+fn v1_function_archive(archive: &std::path::Path, table: bool) {
+    use libpgdump::ObjectType as OT;
+    let mut dump = libpgdump::new("v1", "UTF8", "18.0").unwrap();
+    let mut add = |desc, namespace: &str, tag: &str, defn: &str, deps| {
+        dump.add_entry(
+            desc,
+            Some(namespace),
+            Some(tag),
+            Some("postgres"),
+            Some(defn),
+            None,
+            None,
+            deps,
+        )
+        .expect("add_entry failed")
+    };
+    // the stand-in for the grantee role entry of the ACL entry
+    let grantee = [add(
+        OT::Encoding,
+        "",
+        "ENCODING",
+        "SET client_encoding = 'UTF8';",
+        &[],
+    )];
+    add(
+        OT::StdStrings,
+        "",
+        "STDSTRINGS",
+        "SET standard_conforming_strings = 'on';",
+        &[],
+    );
+    add(OT::Schema, "", "s", "CREATE SCHEMA s;", &[]);
+    add(
+        OT::Function,
+        "s",
+        "f()",
+        "CREATE FUNCTION s.f() RETURNS integer LANGUAGE sql AS $$ \
+         SELECT 1 $$;",
+        &[],
+    );
+    add(
+        OT::Acl,
+        "s",
+        "f()",
+        "REVOKE ALL ON FUNCTION s.f() FROM PUBLIC;\n\
+         GRANT ALL ON FUNCTION s.f() TO app;",
+        &grantee,
+    );
+    if table {
+        add(
+            OT::Table,
+            "s",
+            "f()",
+            "CREATE TABLE s.\"f()\" (a integer);",
+            &[],
+        );
+        add(
+            OT::Acl,
+            "s",
+            "f()",
+            "GRANT SELECT ON TABLE s.\"f()\" TO app;",
+            &grantee,
+        );
+    }
+    dump.save(archive).expect("failed to save archive");
+}
+
+/// Deploy finds the function of a 1.x function ACL entry by the schema
+/// and tag of the entry, thus the privileges are the same and the plan
+/// is empty
+#[test]
+fn function_acl_without_a_dependency_on_its_function_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("v1.dump");
+    v1_function_archive(&archive, false);
+    let project = dir.path().join("project");
+    pull_project(&archive, &project);
+
+    let script = deploy_script(&project, &archive, &[]);
+
+    for verb in ["GRANT", "REVOKE"] {
+        assert!(
+            !script.contains(&format!("\n{verb} ")),
+            "unexpected {verb} statement in:\n{script}"
+        );
+    }
+}
+
+/// A table ACL entry with no dependency on its table does not find a
+/// routine with the same tag, thus deploy does not compare the
+/// privileges of a table that only the database has
+#[test]
+fn table_acl_without_a_dependency_does_not_match_a_routine() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("v1.dump");
+    v1_function_archive(&source, false);
+    let project = dir.path().join("project");
+    pull_project(&source, &project);
+    let target = dir.path().join("v1-table.dump");
+    v1_function_archive(&target, true);
+
+    let script = deploy_script(&project, &target, &[]);
+
+    assert!(
+        !script.contains("TABLE s."),
+        "unexpected table privileges in:\n{script}"
+    );
+    // the table drop is withheld with no warning, but a withheld
+    // REVOKE on the function gets one
+    assert!(
+        !script.contains("-- WARNING:"),
+        "unexpected withheld privilege change in:\n{script}"
+    );
+}
