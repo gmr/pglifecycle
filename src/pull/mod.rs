@@ -2301,8 +2301,9 @@ impl Assembly {
     }
 
     /// `COMMENT ON FUNCTION schema.fn(args)` — match the full identity
-    /// signature so overloaded functions are not conflated; fall back
-    /// to the base name only when it is unambiguous
+    /// signature, or the argument types only, so overloaded functions
+    /// are not conflated; fall back to the base name only when it is
+    /// unambiguous
     fn apply_function_comment(
         &mut self,
         schema: &str,
@@ -2325,7 +2326,14 @@ impl Assembly {
         let exact = self
             .functions
             .iter()
-            .position(|f| f.schema == schema && f.identity() == name);
+            .position(|f| f.schema == schema && f.identity() == name)
+            .or_else(|| {
+                self.functions.iter().position(|f| {
+                    f.schema == schema
+                        && f.name == base
+                        && f.matches_types(name)
+                })
+            });
         let index = exact.or_else(|| {
             let mut candidates = self
                 .functions
@@ -2369,7 +2377,14 @@ impl Assembly {
         let exact = self
             .procedures
             .iter()
-            .position(|p| p.schema == schema && p.identity() == signature);
+            .position(|p| p.schema == schema && p.identity() == signature)
+            .or_else(|| {
+                self.procedures.iter().position(|p| {
+                    p.schema == schema
+                        && p.name == base
+                        && p.matches_types(&signature)
+                })
+            });
         let index = exact.or_else(|| {
             let mut candidates = self
                 .procedures
@@ -3645,6 +3660,50 @@ mod tests {
                 other => panic!("unexpected parameter type {other}"),
             }
         }
+    }
+
+    /// A 1.x archive names an overload by its argument types only, so
+    /// the comment does not match the identity, which has the names
+    #[test]
+    fn function_comments_match_overloads_by_types() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Function,
+            "test",
+            "fn(a integer)",
+            "CREATE FUNCTION test.fn(a integer) RETURNS integer \
+             LANGUAGE sql AS $$ SELECT a $$;",
+        );
+        add(
+            &mut dump,
+            OT::Function,
+            "test",
+            "fn(a integer, b timestamp with time zone)",
+            "CREATE FUNCTION test.fn(a integer, \
+             b timestamp with time zone) RETURNS integer \
+             LANGUAGE sql AS $$ SELECT a $$;",
+        );
+        add(
+            &mut dump,
+            OT::Comment,
+            "test",
+            "FUNCTION fn(integer, timestamptz)",
+            "COMMENT ON FUNCTION test.fn(integer, timestamptz) \
+             IS 'two arguments';",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        let comments: Vec<_> = assembly
+            .functions
+            .iter()
+            .map(|f| {
+                (f.parameters.as_ref().unwrap().len(), f.comment.as_deref())
+            })
+            .collect();
+        assert!(comments.contains(&(1, None)));
+        assert!(comments.contains(&(2, Some("two arguments"))));
     }
 
     #[test]

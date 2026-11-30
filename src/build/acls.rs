@@ -667,7 +667,8 @@ fn find_object(
 }
 
 /// Function ACLs are keyed `schema.name(args)`: match the identity
-/// signature exactly, falling back to the bare name only when it is
+/// signature exactly, then the argument types only (as a 1.x project
+/// writes the key), falling back to the bare name only when it is
 /// unambiguous, so overloads never bind to the wrong entry. A function
 /// that the project does not have is a function of an extension when
 /// its schema has one extension: pg_dump writes the ACL of a function
@@ -685,7 +686,20 @@ fn find_function<'a>(
         return Some(*item);
     }
     let base = split_signature(name).map_or(name, |(base, _)| base);
-    match index.functions_by_name.get(&(schema, base.to_string())) {
+    let overloads = index.functions_by_name.get(&(schema, base.to_string()));
+    if let Some(item) =
+        overloads
+            .into_iter()
+            .flatten()
+            .find(|item| match &item.definition {
+                Definition::Function(f) => f.matches_types(name),
+                Definition::Procedure(p) => p.matches_types(name),
+                _ => false,
+            })
+    {
+        return Some(*item);
+    }
+    match overloads {
         Some(matches) => (matches.len() == 1).then(|| matches[0]),
         None => index.sole_extensions.get(schema?).copied(),
     }
@@ -997,6 +1011,60 @@ mod tests {
             }))
             .unwrap(),
         )
+    }
+
+    /// A 1.x project keys the grant on an overload by its argument
+    /// types only, which the identity (with the names) does not match
+    #[test]
+    fn attaches_overloaded_function_acls_by_types() {
+        let function = |parameters: Value| -> models::Function {
+            serde_json::from_value(json!({
+                "name": "f", "schema": "s", "owner": "app",
+                "parameters": parameters, "returns": "integer",
+                "language": "sql", "definition": "SELECT 1",
+            }))
+            .unwrap()
+        };
+        let reader: models::Role = serde_json::from_value(json!({
+            "name": "reader",
+            "grants": {"functions": {
+                "s.f(integer, timestamp with time zone)": ["EXECUTE"],
+            }},
+        }))
+        .unwrap();
+        let project = project_with(vec![
+            item(
+                0,
+                ObjectType::Function,
+                Definition::Function(function(json!([
+                    {"mode": "IN", "name": "a", "data_type": "integer"},
+                ]))),
+            ),
+            item(
+                1,
+                ObjectType::Function,
+                Definition::Function(function(json!([
+                    {"mode": "IN", "name": "a", "data_type": "integer"},
+                    {"mode": "IN", "name": "b", "data_type": "timestamptz"},
+                ]))),
+            ),
+            item(2, ObjectType::Role, Definition::Role(reader)),
+        ]);
+        let dump = build_dump(&project);
+        let overload = dump
+            .entries()
+            .iter()
+            .find(|e| {
+                e.desc == libpgdump::ObjectType::Function
+                    && e.defn
+                        .as_deref()
+                        .is_some_and(|d| d.contains("b timestamp"))
+            })
+            .unwrap();
+        let acl =
+            find_acl(&dump, "FUNCTION f(integer, timestamp with time zone)");
+        assert_eq!(acl.dependencies, vec![overload.dump_id]);
+        assert_eq!(acl.owner.as_deref(), Some("app"));
     }
 
     /// pg_dump writes the ACL of an aggregate ON FUNCTION, and the ACL

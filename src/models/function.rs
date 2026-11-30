@@ -135,6 +135,26 @@ impl Function {
             .collect();
         format!("{}({})", self.name, args.join(", "))
     }
+
+    /// True when `signature` (`name(type, ...)`) gives the types of
+    /// the input arguments of this function, as PostgreSQL resolves
+    /// `COMMENT ON FUNCTION` and `GRANT ON FUNCTION`: types only, and
+    /// no `OUT` arguments. A 1.x project writes these signatures,
+    /// which [`Self::identity`] does not match when the arguments
+    /// have names.
+    pub fn matches_types(&self, signature: &str) -> bool {
+        matches_types(&self.parameters, signature)
+    }
+}
+
+/// See [`Function::matches_types`]
+fn matches_types(
+    parameters: &Option<Vec<FunctionParameter>>,
+    signature: &str,
+) -> bool {
+    crate::project::tag_signature(signature).is_some_and(|(_, types)| {
+        types == crate::project::parameter_signature(parameters)
+    })
 }
 
 /// Represents a single parameter for a function
@@ -246,6 +266,11 @@ impl Procedure {
     /// The identity signature, as [`Function::identity`] computes it
     pub fn identity(&self) -> String {
         self.as_function().identity()
+    }
+
+    /// As [`Function::matches_types`]
+    pub fn matches_types(&self, signature: &str) -> bool {
+        matches_types(&self.parameters, signature)
     }
 
     /// The same procedure in the form deploy compares, where each field
