@@ -136,7 +136,11 @@ pub(crate) fn create_table(
     let mut columns = Vec::new();
     for element in node.find_all("TableElement") {
         if let Some(column_def) = element.child_of_kind("columnDef") {
-            columns.push(column(&column_def, src));
+            columns.push(column_with_named_check(
+                &column_def,
+                src,
+                &mut table,
+            ));
         } else if let Some(constraint) =
             element.child_of_kind("TableConstraint")
         {
@@ -164,7 +168,11 @@ pub(crate) fn create_table(
     // constraints, are legal here)
     for element in node.find_all("TypedTableElement") {
         if let Some(column_options) = element.child_of_kind("columnOptions") {
-            columns.push(column(&column_options, src));
+            columns.push(column_with_named_check(
+                &column_options,
+                src,
+                &mut table,
+            ));
         } else if let Some(constraint) =
             element.child_of_kind("TableConstraint")
         {
@@ -245,6 +253,42 @@ pub(crate) fn inherits(node: &Node, src: &str) -> Option<Vec<String>> {
         })
         .collect();
     (!parents.is_empty()).then_some(parents)
+}
+
+/// The column of `node`, with a CHECK that has a name moved to the
+/// CHECKs of `table`. The column model has no name for its CHECK, and
+/// PostgreSQL keeps a column CHECK as a CHECK of the table. The name
+/// is necessary: a CHECK of a partition merges with the CHECK of the
+/// parent that has the same name.
+fn column_with_named_check(
+    node: &Node,
+    src: &str,
+    table: &mut Table,
+) -> Column {
+    let mut column = column(node, src);
+    for qual in node.find_all("ColConstraint") {
+        let (Some(name), Some(elem)) = (
+            qual.child_of_kind("name"),
+            qual.child_of_kind("ColConstraintElem"),
+        ) else {
+            continue;
+        };
+        if elem.child_of_kind("kw_check").is_none() {
+            continue;
+        }
+        if let Some(expr) = elem.child_of_kind("a_expr") {
+            column.check_constraint = None;
+            table.check_constraints.get_or_insert_default().push(
+                CheckConstraint {
+                    name: unquote(name.text(src)),
+                    expression: expr.text(src).to_string(),
+                    enforced: None,
+                    not_valid: None,
+                },
+            );
+        }
+    }
+    column
 }
 
 pub(crate) fn column(node: &Node, src: &str) -> Column {

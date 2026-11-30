@@ -5152,6 +5152,44 @@ mod tests {
     }
 
     #[test]
+    fn partition_of_child_column_check_merges_with_parent_check() {
+        // PostgreSQL merges a child CHECK with the parent CHECK that
+        // has the same name; build must not make a second CHECK
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "p",
+            "CREATE TABLE test.p (id integer, \
+             CONSTRAINT positive CHECK (id > 0)) \
+             PARTITION BY LIST (id);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "c",
+            "CREATE TABLE test.c PARTITION OF test.p \
+             (id WITH OPTIONS CONSTRAINT positive CHECK (id > 0)) \
+             FOR VALUES IN (1) WITH (fillfactor=90);",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let child = assembly.tables.iter().find(|t| t.name == "c").unwrap();
+        let checks: Vec<_> = child
+            .with_table_checks()
+            .check_constraints
+            .into_iter()
+            .flatten()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(checks, ["positive"]);
+    }
+
+    #[test]
     fn keeps_partition_of_children_with_column_security_labels() {
         let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
         add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
