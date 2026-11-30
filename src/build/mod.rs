@@ -441,6 +441,12 @@
 //!      insert does not repeat a loaded value. The restart is not
 //!      less than the minimum of the sequence. The data is added by
 //!      `build`, not `assemble`, so `deploy` does not see it.
+//! 137. A trigger's `condition` renders inside parentheses when no
+//!      pair encloses all of it, as the grammar requires. The Python
+//!      rendered it as written, and pull keeps the expression inside
+//!      `WHEN (...)`, so `WHEN (new.a = 1) AND (new.b IS NULL)` came
+//!      back as `WHEN (new.a = 1) AND ...`, which does not parse. No
+//!      test-project trigger has a condition.
 
 pub(crate) mod acls;
 mod calls;
@@ -4782,9 +4788,15 @@ pub(crate) fn render_trigger(
         create.push("FOR EACH".into());
         create.push(for_each.clone());
     }
+    // the grammar needs parentheses around the condition; a condition
+    // that has no pair around all of it gets one (deviation 137)
     if let Some(condition) = &trigger.condition {
         create.push("WHEN".into());
-        create.push(condition.clone());
+        if crate::utils::strip_outer_parens(condition) == condition.trim() {
+            create.push(format!("({})", condition.trim()));
+        } else {
+            create.push(condition.clone());
+        }
     }
     create.push("EXECUTE".into());
     create.push("FUNCTION".into());
@@ -5896,6 +5908,33 @@ mod tests {
             "CREATE CONSTRAINT TRIGGER emit AFTER INSERT ON test.t \
              FOR EACH ROW EXECUTE FUNCTION \
              test.emit('audit', 'true', '42', '1.5')"
+        );
+    }
+
+    /// The grammar needs parentheses around a WHEN condition. Pull
+    /// keeps the expression inside them, so `WHEN (a) AND (b)` comes
+    /// back as `(a) AND (b)`, which no outer pair encloses.
+    #[test]
+    fn renders_trigger_condition_in_parentheses() {
+        let render = |condition: &str| {
+            let mut trigger = constraint_trigger(false);
+            trigger.condition = Some(condition.into());
+            render_trigger(&trigger, "test.t").0.join(" ")
+        };
+        assert!(
+            render("(new.a = 1) AND (new.b IS NULL)").contains(
+                "ROW WHEN ((new.a = 1) AND (new.b IS NULL)) EXECUTE"
+            )
+        );
+        assert!(
+            render("new.a IS DISTINCT FROM old.a")
+                .contains("ROW WHEN (new.a IS DISTINCT FROM old.a) EXECUTE")
+        );
+        // a condition already in parentheses, as pull reads it from
+        // pg_dump, renders as before
+        assert!(
+            render("(new.a <> old.a)")
+                .contains("ROW WHEN (new.a <> old.a) EXECUTE")
         );
     }
 
