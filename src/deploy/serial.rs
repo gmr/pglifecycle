@@ -123,6 +123,11 @@ pub(crate) fn expand(
             else {
                 continue;
             };
+            // the database column is serial too (a dump that keeps the
+            // serial type): both sides are in the same form
+            if integer_type(&existing.data_type).is_some() {
+                continue;
+            }
             let owner = names::name(&format!(
                 "{}.{}.{}",
                 quote_ident(&table.schema),
@@ -313,6 +318,9 @@ mod tests {
                  "default": "nextval('test.t_b_seq'::regclass)"},
                 {"name": "Q", "data_type": "integer", "nullable": false},
                 {"name": "x", "data_type": "integer"},
+                // a dump that keeps the serial type, as 1.x wrote it
+                {"name": "s", "data_type": "smallserial",
+                 "nullable": false},
             ],
         }))
         .unwrap();
@@ -562,6 +570,30 @@ mod tests {
         assert_eq!(
             columns(&project)[0]["default"],
             "nextval('test.mine'::regclass)"
+        );
+    }
+
+    /// A column that is serial in the database too (a dump that keeps
+    /// the serial type) stays serial: both sides compare in one form,
+    /// and no sequence is added
+    #[test]
+    fn serial_in_the_database_stays_serial() {
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "s", "data_type": "smallserial",
+                             "nullable": false}],
+            })],
+            vec![],
+        );
+        let implied = expand(&mut project, &database());
+        assert!(implied.is_empty());
+        assert_eq!(project.inventory.len(), 1);
+        assert_eq!(
+            columns(&project),
+            serde_json::json!([
+                {"name": "s", "data_type": "smallserial", "nullable": false},
+            ])
         );
     }
 }
