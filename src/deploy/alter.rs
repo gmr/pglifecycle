@@ -6589,11 +6589,14 @@ mod tests {
     }
 
     /// A partition index that a rebuilt group makes again loses its
-    /// CLUSTER mark, so the partition marks it again
+    /// CLUSTER mark, so the partition marks it again. Only the parent's
+    /// index changes: the marked partition index is the same on both
+    /// sides, so only the rebuilt group causes the mark.
     #[test]
     fn a_rebuilt_group_marks_the_clustered_index_again() {
         let (repo_parent, mut repo_child) = partitioned(None);
-        let (db_parent, mut db_child) = partitioned(Some("DESC"));
+        let (db_parent, _) = partitioned(Some("DESC"));
+        let (_, mut db_child) = partitioned(None);
         for table in [&mut repo_child, &mut db_child] {
             table.cluster_on = Some(String::from("p1_at"));
         }
