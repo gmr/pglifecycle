@@ -1768,7 +1768,23 @@ impl Assembly {
     }
 
     fn apply_role_statement(&mut self, statement: Statement, source: &str) {
+        let created = matches!(statement, Statement::CreateRole(_));
         match statement {
+            Statement::CreateRole(def) | Statement::AlterRole(def)
+                if def.password.is_some() || def.valid_until.is_some() =>
+            {
+                let name = def.name.clone();
+                self.merge_role(def, created);
+                // role.yml has no password or valid_until, so a NOLOGIN
+                // role keeps the statement in remaining.yaml as well
+                if self.role(&name).options.login != Some(true) {
+                    log::warn!(
+                        "Role {name} is NOLOGIN: role.yml cannot hold its \
+                         PASSWORD or VALID UNTIL"
+                    );
+                    self.push_role_remaining(source);
+                }
+            }
             Statement::CreateRole(def) => self.merge_role(def, true),
             Statement::AlterRole(def) => self.merge_role(def, false),
             Statement::AlterRoleSetting { role, name, value } => {
@@ -5209,6 +5225,35 @@ mod tests {
         };
         assert!(!render(&[]).contains("md5abc"));
         assert!(render(&["--include-password-hashes"]).contains("md5abc"));
+    }
+
+    /// role.yml has no password or valid_until, so a NOLOGIN role that
+    /// sets them keeps its statement in remaining.yaml; a LOGIN role
+    /// does not
+    #[test]
+    fn nologin_role_password_is_kept_in_remaining() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        for (name, sql) in [
+            ("ro", "CREATE ROLE ro WITH NOLOGIN PASSWORD $$md5abc$$;"),
+            ("old", "CREATE ROLE old VALID UNTIL $$2030-01-01$$;"),
+            ("app", "CREATE USER app PASSWORD $$md5def$$;"),
+        ] {
+            add(&mut dump, OT::Role, "", name, sql);
+        }
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+
+        let kept: Vec<_> = assembly
+            .remaining
+            .iter()
+            .filter_map(|r| r.defn.as_deref())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[0].contains("CREATE ROLE ro"));
+        assert!(kept[1].contains("CREATE ROLE old"));
+        // the roles are still modeled
+        assert!(assembly.roles["ro"].created);
+        assert!(assembly.roles["old"].created);
     }
 
     /// LOGIN roles become users, NOLOGIN roles stay roles, and reserved

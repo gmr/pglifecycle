@@ -486,14 +486,6 @@ impl Writer {
                 };
                 self.save(top_level("users", name)?, &user)?;
             } else {
-                // role.yml has no password or valid_until; say so,
-                // because the project loses them
-                if state.password.is_some() || state.valid_until.is_some() {
-                    log::warn!(
-                        "Role {name} is NOLOGIN: its password and VALID \
-                         UNTIL are not written to the project"
-                    );
-                }
                 let role = models::Role {
                     name: name.clone(),
                     comment: state.comment.clone(),
