@@ -127,10 +127,15 @@ pub(crate) fn expand(
             // serial type): both sides are in the same form
             if let Some(stored) = integer_type(&existing.data_type) {
                 // ALTER COLUMN ... TYPE refuses a serial type: a width
-                // change uses the integer type
-                if stored != data_type {
-                    column.data_type = data_type.to_string();
-                }
+                // change uses the integer type, and the same width uses
+                // the database spelling (serial4 and serial are equal).
+                // The dump has no entry for the implicit sequence, thus
+                // a width change does not change the sequence type.
+                column.data_type = if stored == data_type {
+                    existing.data_type.clone()
+                } else {
+                    data_type.to_string()
+                };
                 // a serial column is NOT NULL on the two sides: when
                 // the project omits nullable, use the database value,
                 // thus the diff drops no NOT NULL
@@ -600,6 +605,27 @@ mod tests {
         let implied = expand(&mut project, &database());
         assert!(implied.is_empty());
         assert_eq!(project.inventory.len(), 1);
+        assert_eq!(
+            columns(&project),
+            serde_json::json!([
+                {"name": "s", "data_type": "smallserial", "nullable": false},
+            ])
+        );
+    }
+
+    /// A serial column of the database with the same width in another
+    /// spelling gets the database spelling, thus the diff has no TYPE
+    #[test]
+    fn serial_in_the_database_with_other_spelling() {
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "s", "data_type": "serial2"}],
+            })],
+            vec![],
+        );
+        let implied = expand(&mut project, &database());
+        assert!(implied.is_empty());
         assert_eq!(
             columns(&project),
             serde_json::json!([
