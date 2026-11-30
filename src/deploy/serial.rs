@@ -123,6 +123,27 @@ pub(crate) fn expand(
             else {
                 continue;
             };
+            // the database column is serial too (a dump that keeps the
+            // serial type): both sides are in the same form
+            if let Some(stored) = integer_type(&existing.data_type) {
+                // ALTER COLUMN ... TYPE refuses a serial type: a width
+                // change uses the integer type, and the same width uses
+                // the database spelling (serial4 and serial are equal).
+                // The dump has no entry for the implicit sequence, thus
+                // a width change does not change the sequence type.
+                column.data_type = if stored == data_type {
+                    existing.data_type.clone()
+                } else {
+                    data_type.to_string()
+                };
+                // a serial column is NOT NULL on the two sides: when
+                // the project omits nullable, use the database value,
+                // thus the diff drops no NOT NULL
+                if column.nullable.is_none() {
+                    column.nullable = existing.nullable;
+                }
+                continue;
+            }
             let owner = names::name(&format!(
                 "{}.{}.{}",
                 quote_ident(&table.schema),
@@ -313,6 +334,9 @@ mod tests {
                  "default": "nextval('test.t_b_seq'::regclass)"},
                 {"name": "Q", "data_type": "integer", "nullable": false},
                 {"name": "x", "data_type": "integer"},
+                // a dump that keeps the serial type, as 1.x wrote it
+                {"name": "s", "data_type": "smallserial",
+                 "nullable": false},
             ],
         }))
         .unwrap();
@@ -562,6 +586,73 @@ mod tests {
         assert_eq!(
             columns(&project)[0]["default"],
             "nextval('test.mine'::regclass)"
+        );
+    }
+
+    /// A column that is serial in the database too (a dump that keeps
+    /// the serial type) stays serial: both sides compare in one form,
+    /// and no sequence is added
+    #[test]
+    fn serial_in_the_database_stays_serial() {
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "s", "data_type": "smallserial",
+                             "nullable": false}],
+            })],
+            vec![],
+        );
+        let implied = expand(&mut project, &database());
+        assert!(implied.is_empty());
+        assert_eq!(project.inventory.len(), 1);
+        assert_eq!(
+            columns(&project),
+            serde_json::json!([
+                {"name": "s", "data_type": "smallserial", "nullable": false},
+            ])
+        );
+    }
+
+    /// A serial column of the database with the same width in another
+    /// spelling gets the database spelling, thus the diff has no TYPE
+    #[test]
+    fn serial_in_the_database_with_other_spelling() {
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "s", "data_type": "serial2"}],
+            })],
+            vec![],
+        );
+        let implied = expand(&mut project, &database());
+        assert!(implied.is_empty());
+        assert_eq!(
+            columns(&project),
+            serde_json::json!([
+                {"name": "s", "data_type": "smallserial", "nullable": false},
+            ])
+        );
+    }
+
+    /// A serial column of the database with a different width gets
+    /// the integer type, which ALTER COLUMN ... TYPE accepts. A column
+    /// that omits nullable gets the database value.
+    #[test]
+    fn serial_in_the_database_with_other_width() {
+        let mut project = project(
+            vec![serde_json::json!({
+                "name": "t", "schema": "test", "owner": "o",
+                "columns": [{"name": "s", "data_type": "bigserial"}],
+            })],
+            vec![],
+        );
+        let implied = expand(&mut project, &database());
+        assert!(implied.is_empty());
+        assert_eq!(
+            columns(&project),
+            serde_json::json!([
+                {"name": "s", "data_type": "bigint", "nullable": false},
+            ])
         );
     }
 }
