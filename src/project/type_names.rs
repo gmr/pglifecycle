@@ -14,8 +14,11 @@ use crate::project::{split_sql_name, tag_signature};
 
 /// A message for each type name with no schema that is not a built-in
 /// type and not a type or a domain of the project in the schema of
-/// the object that uses it. Each message names the file, the field
-/// and the type. `paths` is parallel to `inventory`.
+/// the object that uses it. PostgreSQL searches pg_catalog even with
+/// an empty search_path, so a `pg_` name is the row type of a catalog
+/// relation or view (pg_class, pg_stat_activity), unless the project
+/// has a type or a domain with that name. Each message names the
+/// file, the field and the type. `paths` is parallel to `inventory`.
 pub(super) fn unresolved_type_names(
     inventory: &[Item],
     paths: &[Option<PathBuf>],
@@ -36,7 +39,10 @@ pub(super) fn unresolved_type_names(
             let Some(name) = unqualified(&data_type) else {
                 continue;
             };
-            if types.contains(&(schema, name.clone())) {
+            if types.contains(&(schema, name.clone()))
+                || (name.starts_with("pg_")
+                    && !types.iter().any(|(_, n)| *n == name))
+            {
                 continue;
             }
             messages.push(format!(
@@ -61,8 +67,7 @@ pub(super) fn unresolved_type_names(
 /// The name of the type with no modifier and no array suffix, when it
 /// has no schema and is not a built-in type. A name that refers to a
 /// column (`t.c%TYPE`) or `NONE` (no operator argument) is no type,
-/// a serial type is an integer type, and a `pg_` name is a type of
-/// pg_catalog.
+/// and a serial type is an integer type.
 fn unqualified(data_type: &str) -> Option<String> {
     let text = data_type.trim();
     let lower = text.to_ascii_lowercase();
@@ -79,14 +84,7 @@ fn unqualified(data_type: &str) -> Option<String> {
     let base = base.strip_prefix("setof ").unwrap_or(&base);
     let base = base.trim_end_matches("[]");
     let (namespace, name) = split_sql_name(base);
-    // PostgreSQL searches pg_catalog even with an empty search_path, so
-    // the row type of each catalog relation or view (pg_class,
-    // pg_stat_activity) is found with no schema.
-    // ponytail: the pg_ prefix is reserved for schemas, not for types,
-    // so a project type public.pg_x given with no schema is not found
-    // here; check the catalog types by name if that occurs.
-    (namespace.is_empty() && !is_built_in(base) && !name.starts_with("pg_"))
-        .then_some(name)
+    (namespace.is_empty() && !is_built_in(base)).then_some(name)
 }
 
 /// Each field of the definition that holds a type name, with a label
@@ -349,9 +347,6 @@ mod tests {
             "public.citext[]",
             "\"My Schema\".\"My Type\"",
             "pg_catalog.pg_class",
-            "setof pg_stat_activity",
-            "pg_class",
-            "pg_stat_user_tables[]",
             "test.t.c%TYPE",
             "serial",
             "BIGSERIAL",
@@ -396,7 +391,9 @@ mod tests {
     }
 
     /// A name of a project type or domain in the schema of the object is
-    /// found; a type of another schema, or of no object, is not
+    /// found; a type of another schema, or of no object, is not. A `pg_`
+    /// name is a catalog row type, unless the project has a type or a
+    /// domain with that name.
     #[test]
     fn names_each_unresolved_type_with_its_file_and_field() {
         let inventory = vec![
@@ -421,7 +418,21 @@ mod tests {
                             {"name": "a", "data_type": "mood"},
                             {"name": "b", "data_type": "text"},
                             {"name": "c", "data_type": "citext"},
+                            {"name": "d", "data_type": "pg_class"},
+                            {"name": "e", "data_type": "pg_stat_user_tables[]"},
+                            {"name": "f", "data_type": "pg_x"},
                         ],
+                    }))
+                    .unwrap(),
+                ),
+            ),
+            item(
+                3,
+                ObjectType::Domain,
+                Definition::Domain(
+                    serde_json::from_value(json!({
+                        "name": "pg_x", "schema": "other", "owner": "o",
+                        "data_type": "text",
                     }))
                     .unwrap(),
                 ),
@@ -435,7 +446,7 @@ mod tests {
                         "parameters": [
                             {"mode": "IN", "name": "m", "data_type": "mood"},
                         ],
-                        "returns": "TABLE(x halfvec)",
+                        "returns": "TABLE(x halfvec, y pg_stat_activity)",
                         "language": "sql", "definition": "SELECT 1",
                     }))
                     .unwrap(),
@@ -445,12 +456,14 @@ mod tests {
         let paths = vec![
             Some(PathBuf::from("types/test.yaml")),
             Some(PathBuf::from("tables/test/t.yaml")),
+            Some(PathBuf::from("domains/other/pg_x.yaml")),
             Some(PathBuf::from("functions/other/f.yaml")),
         ];
         let messages = unresolved_type_names(&inventory, &paths);
-        assert_eq!(messages.len(), 3, "{messages:#?}");
+        assert_eq!(messages.len(), 4, "{messages:#?}");
         for (message, (path, field, data_type)) in messages.iter().zip([
             ("tables/test/t.yaml", "column c data_type", "citext"),
+            ("tables/test/t.yaml", "column f data_type", "pg_x"),
             ("functions/other/f.yaml", "parameter m data_type", "mood"),
             ("functions/other/f.yaml", "returns", "halfvec"),
         ]) {
