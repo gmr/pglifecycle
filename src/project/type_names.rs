@@ -61,7 +61,8 @@ pub(super) fn unresolved_type_names(
 /// The name of the type with no modifier and no array suffix, when it
 /// has no schema and is not a built-in type. A name that refers to a
 /// column (`t.c%TYPE`) or `NONE` (no operator argument) is no type,
-/// and a serial type is an integer type.
+/// a serial type is an integer type, and a `pg_` name is a type of
+/// pg_catalog.
 fn unqualified(data_type: &str) -> Option<String> {
     let text = data_type.trim();
     let lower = text.to_ascii_lowercase();
@@ -78,7 +79,14 @@ fn unqualified(data_type: &str) -> Option<String> {
     let base = base.strip_prefix("setof ").unwrap_or(&base);
     let base = base.trim_end_matches("[]");
     let (namespace, name) = split_sql_name(base);
-    (namespace.is_empty() && !is_built_in(base)).then_some(name)
+    // PostgreSQL searches pg_catalog even with an empty search_path, so
+    // the row type of each catalog relation or view (pg_class,
+    // pg_stat_activity) is found with no schema.
+    // ponytail: the pg_ prefix is reserved for schemas, not for types,
+    // so a project type public.pg_x given with no schema is not found
+    // here; check the catalog types by name if that occurs.
+    (namespace.is_empty() && !is_built_in(base) && !name.starts_with("pg_"))
+        .then_some(name)
 }
 
 /// Each field of the definition that holds a type name, with a label
@@ -341,6 +349,9 @@ mod tests {
             "public.citext[]",
             "\"My Schema\".\"My Type\"",
             "pg_catalog.pg_class",
+            "setof pg_stat_activity",
+            "pg_class",
+            "pg_stat_user_tables[]",
             "test.t.c%TYPE",
             "serial",
             "BIGSERIAL",
@@ -356,6 +367,7 @@ mod tests {
             ("\"Mood\"", "Mood"),
             ("setof mood", "mood"),
             ("halfvec(1536)", "halfvec"),
+            ("setof stat_activity", "stat_activity"),
         ] {
             assert_eq!(
                 unqualified(data_type).as_deref(),
