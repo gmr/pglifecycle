@@ -5,9 +5,18 @@
 # writes has this type. libpgdump defines the type, and pull accepts it.
 UNEXERCISED FOREIGN SERVER
 #
+# pg_dump does not write roles. A 1.x build writes each role statement
+# as a GROUP, ROLE or USER entry, and pull accepts them. The unit test
+# pull::tests::archive_role_entries_are_modeled covers these types.
+UNEXERCISED GROUP
+UNEXERCISED ROLE
+#
 # A security label needs a label provider loaded in the server, and the
 # postgres:18 image of the gates has none (dummy_seclabel is a test
 # module that the image does not ship). Thus no fixture can hold a
 # SECURITY LABEL. Unit and integration tests on archives cover it:
 # ddl::object, pull, deploy::alter::security_label and tests/deploy.rs.
 UNEXERCISED SECURITY LABEL
+#
+# See GROUP and ROLE above.
+UNEXERCISED USER

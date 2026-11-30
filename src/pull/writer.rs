@@ -100,11 +100,28 @@ pub fn render(
             .remaining
             .iter()
             .map(|r| {
+                // a role entry of an archive keeps its password hash,
+                // which is a secret, as in the users/ files
+                let defn = match &r.defn {
+                    Some(sql) if !writer.include_password_hashes => {
+                        crate::ddl::without_role_passwords(sql).or_else(|| {
+                            log::warn!(
+                                "Removed the SQL of a {} entry in {} \
+                                     because it can hold a password; \
+                                     pull with --include-password-hashes",
+                                r.desc,
+                                super::REMAINING_FILE
+                            );
+                            None
+                        })
+                    }
+                    defn => defn.clone(),
+                };
                 json!({
                     "desc": r.desc,
                     "namespace": r.namespace,
                     "tag": r.tag,
-                    "defn": r.defn,
+                    "defn": defn,
                 })
             })
             .collect();
@@ -472,7 +489,12 @@ impl Writer {
                     comment: state.comment.clone(),
                     security_labels: state.security_labels.clone(),
                     environments: None,
-                    password: state.password.clone(),
+                    // pg_dumpall omits the hash without the option, but
+                    // the USER entries of a 1.x archive keep it
+                    password: state
+                        .password
+                        .clone()
+                        .filter(|_| self.include_password_hashes),
                     valid_until: state.valid_until.clone(),
                     grants: state.grants.to_acls(),
                     revocations: state.revocations.to_acls(),

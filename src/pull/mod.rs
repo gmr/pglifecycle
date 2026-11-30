@@ -85,6 +85,9 @@ pub const MODELED_DESCS: &[libpgdump::ObjectType] = {
         OT::SecurityLabel,
         OT::Acl,
         OT::DatabaseProperties,
+        OT::Role,
+        OT::User,
+        OT::Group,
     ]
 };
 
@@ -588,6 +591,9 @@ pub struct RoleState {
     pub options: models::RoleOptions,
     pub password: Option<String>,
     pub valid_until: Option<String>,
+    /// The statements that set VALID UNTIL. They go to remaining.yaml
+    /// if the role is NOLOGIN after all its statements are merged.
+    valid_until_statements: Vec<String>,
     pub settings: Map<String, Value>,
     pub grants: AclMaps,
     pub revocations: AclMaps,
@@ -1022,6 +1028,7 @@ impl Assembly {
         self.apply_attached_partitions();
         self.apply_default_row_security();
         self.apply_empty_argument_lists();
+        self.keep_nologin_valid_until();
         task.finish();
         Ok(())
     }
@@ -1200,6 +1207,7 @@ impl Assembly {
                 }
             }
         }
+        self.keep_nologin_valid_until();
         Ok(())
     }
 
@@ -1807,7 +1815,22 @@ impl Assembly {
     }
 
     fn apply_role_statement(&mut self, statement: Statement, source: &str) {
+        let created = matches!(statement, Statement::CreateRole(_));
         match statement {
+            // role.yml has no valid_until, so a NOLOGIN role keeps its
+            // VALID UNTIL statements in remaining.yaml as well. A later
+            // ALTER ROLE can change LOGIN, so keep_nologin_valid_until
+            // decides after all statements are merged. A password alone
+            // is a secret that cannot log in, so it is not a reason to
+            // keep the statement.
+            Statement::CreateRole(def) | Statement::AlterRole(def)
+                if def.valid_until.is_some() =>
+            {
+                self.role(&def.name)
+                    .valid_until_statements
+                    .push(source.to_string());
+                self.merge_role(def, created);
+            }
             Statement::CreateRole(def) => self.merge_role(def, true),
             Statement::AlterRole(def) => self.merge_role(def, false),
             Statement::AlterRoleSetting { role, name, value } => {
@@ -1924,6 +1947,28 @@ impl Assembly {
 
     fn tablespace(&mut self, name: &str) -> Option<&mut models::Tablespace> {
         self.tablespaces.iter_mut().find(|t| t.name == name)
+    }
+
+    /// Keep the VALID UNTIL statements of each role that is NOLOGIN
+    /// after all its statements are merged; role.yml cannot hold them
+    fn keep_nologin_valid_until(&mut self) {
+        let mut kept = Vec::new();
+        for (name, state) in &mut self.roles {
+            let statements = std::mem::take(&mut state.valid_until_statements);
+            if state.options.login == Some(true)
+                || (state.password.is_none() && state.valid_until.is_none())
+            {
+                continue;
+            }
+            log::warn!(
+                "Role {name} is NOLOGIN: role.yml cannot hold its PASSWORD \
+                 or VALID UNTIL"
+            );
+            kept.extend(statements);
+        }
+        for source in kept {
+            self.push_role_remaining(&source);
+        }
     }
 
     /// Keep a statement of the globals dump that has nowhere to go
@@ -5323,6 +5368,182 @@ mod tests {
         assert!(user.contains("comment: application role"));
         let role = files.get(Path::new("roles/readonly.yaml")).unwrap();
         assert!(role.contains("comment: read-only role"));
+    }
+
+    /// A 1.x build writes each role statement as its own USER, ROLE or
+    /// GROUP archive entry, a DROP ... IF EXISTS entry before each
+    /// CREATE, and role memberships as ACL entries. pull models all of
+    /// them, as it does the same statements of a pg_dumpall dump.
+    #[test]
+    fn archive_role_entries_are_modeled() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::User, "", "app", "DROP USER IF EXISTS app;");
+        add(
+            &mut dump,
+            OT::User,
+            "",
+            "app",
+            "CREATE USER app WITH NOSUPERUSER CONNECTION LIMIT 5 \
+             ENCRYPTED PASSWORD $$md5abc$$;",
+        );
+        add(
+            &mut dump,
+            OT::Group,
+            "",
+            "staff",
+            "DROP GROUP IF EXISTS staff;",
+        );
+        add(
+            &mut dump,
+            OT::Group,
+            "",
+            "staff",
+            "CREATE GROUP staff WITH NOLOGIN;",
+        );
+        add(&mut dump, OT::Role, "", "ro", "DROP ROLE IF EXISTS ro;");
+        add(
+            &mut dump,
+            OT::Role,
+            "",
+            "ro",
+            "CREATE ROLE ro WITH NOLOGIN;",
+        );
+        add(
+            &mut dump,
+            OT::Role,
+            "",
+            "app",
+            "ALTER ROLE app SET statement_timeout TO $$30s$$;",
+        );
+        add(&mut dump, OT::Acl, "", "staff", "GRANT staff TO app;");
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let app = &assembly.roles["app"];
+        assert!(app.created);
+        // CREATE USER implies LOGIN, so app is a user
+        assert_eq!(classify_role("app", app), Some(RoleKind::User));
+        assert_eq!(app.options.connection_limit, Some(5));
+        assert_eq!(app.password.as_deref(), Some("md5abc"));
+        assert_eq!(app.settings["statement_timeout"], "30s");
+        assert_eq!(app.grants.roles[0].role(), "staff");
+        for name in ["staff", "ro"] {
+            let role = &assembly.roles[name];
+            assert!(role.created);
+            assert_eq!(classify_role(name, role), Some(RoleKind::Role));
+        }
+
+        // as from pg_dumpall, the hash is a secret that only
+        // --include-password-hashes writes to the project
+        use clap::Parser;
+        let render = |extra: &[&str]| {
+            let mut argv = vec!["pglifecycle", "pull", "--dump", "x", "p"];
+            argv.extend(extra);
+            let cli::Action::Pull(args) =
+                cli::Cli::try_parse_from(argv).unwrap().action
+            else {
+                unreachable!()
+            };
+            writer::render(&assembly, &args).unwrap()
+                [Path::new("users/app.yaml")]
+            .clone()
+        };
+        assert!(!render(&[]).contains("md5abc"));
+        assert!(render(&["--include-password-hashes"]).contains("md5abc"));
+    }
+
+    /// role.yml has no valid_until, so a NOLOGIN role that sets it
+    /// keeps its statement in remaining.yaml. Without
+    /// --include-password-hashes, no file of the project holds a
+    /// password hash, remaining.yaml included.
+    #[test]
+    fn nologin_role_password_hash_is_not_written() {
+        const MD5: &str = "md50123456789abcdef0123456789abcdef";
+        const SCRAM: &str = "SCRAM-SHA-256$4096:c2FsdA==$a:b";
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        for (name, sql) in [
+            (
+                "ro",
+                format!("CREATE ROLE ro WITH NOLOGIN PASSWORD '{MD5}';"),
+            ),
+            (
+                "old",
+                format!(
+                    "CREATE ROLE old ENCRYPTED PASSWORD '{MD5}' \
+                     VALID UNTIL '2030-01-01';"
+                ),
+            ),
+            // a membership clause keeps the whole entry
+            ("m", format!("CREATE USER m IN ROLE ro PASSWORD '{SCRAM}';")),
+        ] {
+            add(&mut dump, OT::Role, "", name, &sql);
+        }
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+
+        // a password alone does not keep the statement
+        let kept: Vec<_> = assembly
+            .remaining
+            .iter()
+            .filter_map(|r| r.defn.as_deref())
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.iter().any(|k| k.contains("CREATE ROLE old")));
+        assert!(assembly.roles["ro"].created);
+        assert!(assembly.roles["old"].created);
+
+        use clap::Parser;
+        let render = |extra: &[&str]| {
+            let mut argv = vec!["pglifecycle", "pull", "--dump", "x", "p"];
+            argv.extend(extra);
+            let cli::Action::Pull(args) =
+                cli::Cli::try_parse_from(argv).unwrap().action
+            else {
+                unreachable!()
+            };
+            writer::render(&assembly, &args)
+                .unwrap()
+                .into_values()
+                .collect::<String>()
+        };
+        let files = render(&[]);
+        assert!(!files.contains("md5"), "{files}");
+        assert!(!files.contains("SCRAM-SHA-256$"), "{files}");
+        assert!(files.contains("VALID UNTIL"), "{files}");
+        assert!(files.contains("CREATE USER m IN ROLE ro"), "{files}");
+        let files = render(&["--include-password-hashes"]);
+        assert!(files.contains(MD5));
+        assert!(files.contains(SCRAM));
+    }
+
+    /// A later ALTER ROLE that changes LOGIN decides whether a VALID
+    /// UNTIL statement is kept in remaining.yaml
+    #[test]
+    fn valid_until_is_kept_by_final_login() {
+        let kept = |sql: &str| {
+            let mut assembly = Assembly::default();
+            assembly.ingest_roles(sql).unwrap();
+            assembly
+                .remaining
+                .iter()
+                .filter_map(|r| r.defn.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(
+                "CREATE USER app VALID UNTIL '2030-01-01';\n\
+                 ALTER ROLE app WITH NOLOGIN;\n"
+            ),
+            ["CREATE USER app VALID UNTIL '2030-01-01';"]
+        );
+        assert!(
+            kept(
+                "CREATE ROLE app VALID UNTIL '2030-01-01';\n\
+                 ALTER ROLE app WITH LOGIN;\n"
+            )
+            .is_empty()
+        );
     }
 
     /// LOGIN roles become users, NOLOGIN roles stay roles, and reserved
