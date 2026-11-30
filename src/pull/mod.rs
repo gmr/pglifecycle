@@ -152,6 +152,7 @@ pub fn pull(args: &cli::Pull) -> Result<(), String> {
         &ddl,
         roles,
         args.style,
+        args.resolve_create_as,
     )?;
     let task = progress::spinner("Rendering project");
     let files = writer::render(&assembly, args)?;
@@ -271,13 +272,16 @@ fn source_label(args: &cli::Pull) -> String {
 ///
 /// `roles` controls cluster role/user extraction via pg_dumpall:
 /// `None` skips it; `Some(include_passwords)` extracts roles, including
-/// password hashes only when `true`.
+/// password hashes only when `true`. With `resolve_create_as`, the
+/// server of `conn` describes each CREATE TABLE AS of a dump file (see
+/// [`create_as`]).
 pub fn snapshot(
     dump_path: Option<&Path>,
     conn: &cli::Connection,
     ddl: &pgdump::DumpDdl,
     roles: Option<bool>,
     style: libpgfmt::style::Style,
+    resolve_create_as: bool,
 ) -> Result<(Assembly, libpgdump::Dump), String> {
     let mut temp_dump: Option<tempfile::NamedTempFile> = None;
     let source = match dump_path {
@@ -309,7 +313,7 @@ pub fn snapshot(
     task.finish();
     drop(temp_dump);
     if let Source::File(_) = source {
-        create_as::resolve(&mut dump, conn);
+        create_as::resolve(&mut dump, conn, resolve_create_as);
     }
     let mut assembly = Assembly::default();
     assembly.ingest(&dump)?;

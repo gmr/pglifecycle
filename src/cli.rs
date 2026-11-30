@@ -106,6 +106,11 @@ pub struct Deploy {
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
 
+    /// With --dump, resolve the column types of each CREATE TABLE AS
+    /// entry on the server of the connection options, as pull does
+    #[arg(long, requires = "dump")]
+    pub resolve_create_as: bool,
+
     /// Execute the script against the database in a single transaction
     /// via psql instead of only printing it
     #[arg(long, conflicts_with = "dump")]
@@ -245,6 +250,12 @@ pub struct Pull {
     /// Specify a file with files to skip writing
     #[arg(short, long)]
     pub ignore: Option<PathBuf>,
+
+    /// With --dump, resolve the column types of each CREATE TABLE AS
+    /// entry on the server of the connection options. The server only
+    /// describes the query; the query does not run
+    #[arg(long, requires = "dump")]
+    pub resolve_create_as: bool,
 
     /// Write to destination path even if it already exists
     #[arg(long)]

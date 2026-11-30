@@ -183,7 +183,7 @@ fn create_temp_view(
 }
 
 /// Whether `create` is one SQL statement and no more
-pub(crate) fn one_statement(create: &str) -> bool {
+fn one_statement(create: &str) -> bool {
     crate::ddl::Parser::new()
         .and_then(|mut parser| parser.parse(&format!("{create};")))
         .is_ok_and(|statements| statements.len() == 1)
@@ -202,7 +202,7 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
         "SET LOCAL search_path = '';\n\
          SET LOCAL standard_conforming_strings = on;\n",
     );
-    for (n, (create, result)) in items.iter().enumerate() {
+    for (n, (statement, result)) in items.iter().enumerate() {
         script.push_str(&format!(
             "\\warn {MARKER}{n}\n\
              SAVEPOINT pglifecycle_deparse;\n\
@@ -210,7 +210,7 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
              SELECT pg_catalog.json_build_object('view', {n}, 'query', \
              {result});\n\
              ROLLBACK TO SAVEPOINT pglifecycle_deparse;\n",
-            execute(create)
+            statement
         ));
     }
     script.push_str("ROLLBACK;\n");
@@ -232,7 +232,7 @@ fn execute(create: &str) -> String {
 
 /// The first of `$name$`, `$name1$`, `$name2$`, ... that does not occur
 /// in `text`
-fn dollar_tag(text: &str, name: &str) -> String {
+pub(crate) fn dollar_tag(text: &str, name: &str) -> String {
     (0..)
         .map(|n| match n {
             0 => format!("${name}$"),
@@ -256,7 +256,7 @@ fn run(
         .enumerate()
         .map(|(n, pending)| {
             (
-                pending.create.clone(),
+                execute(&pending.create),
                 format!(
                     "pg_catalog.pg_get_viewdef(\
                      'pg_temp.pglifecycle_deparse_{n}'::pg_catalog.regclass)"
@@ -267,10 +267,10 @@ fn run(
     run_each(&items, conn)
 }
 
-/// Run each `(create, result)` pair with one psql session, in a
-/// transaction that is rolled back: the statement `create` (one
-/// statement, see [`one_statement`]), then the SQL expression `result`,
-/// which gives text. The result of each pair is the text of `result`,
+/// Run each `(statement, result)` pair with one psql session, in a
+/// transaction that is rolled back: `statement`, which psql must read
+/// as is (see [`execute`]), then the SQL expression `result`, which
+/// gives text. The result of each pair is the text of `result`,
 /// or the reason and the psql output of the failure
 pub(crate) fn run_each(
     items: &[(String, String)],
@@ -390,7 +390,7 @@ mod tests {
     #[test]
     fn rolls_back_each_query_and_the_session() {
         let items = [(
-            create_temp_view(0, false, None, "SELECT 1"),
+            execute(&create_temp_view(0, false, None, "SELECT 1")),
             String::from(
                 "pg_catalog.pg_get_viewdef(\
                  'pg_temp.pglifecycle_deparse_0'::pg_catalog.regclass)",

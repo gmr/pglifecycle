@@ -523,23 +523,19 @@ fn archive_with_create_table_as(path: &std::path::Path) {
     dump.save(path).expect("save archive");
 }
 
-/// Run pull of `archive` into `dest` with --allow-unsupported, with or
-/// without the libpq variables that name a server; give stderr
+/// Run pull of `archive` into `dest` with --allow-unsupported, and
+/// with --resolve-create-as when `resolve`; give stderr
 fn pull_command(
     archive: &std::path::Path,
     dest: &std::path::Path,
-    server: bool,
+    resolve: bool,
 ) -> String {
     let mut command =
         std::process::Command::new(env!("CARGO_BIN_EXE_pglifecycle"));
     command.args(["pull", "--allow-unsupported", "--dump"]);
     command.arg(archive).arg(dest);
-    if !server {
-        for name in
-            ["PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE"]
-        {
-            command.env_remove(name);
-        }
+    if resolve {
+        command.arg("--resolve-create-as");
     }
     let output = command.output().expect("run pglifecycle");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -547,9 +543,10 @@ fn pull_command(
     stderr
 }
 
-/// Without a server, pull cannot tell the column types of a CREATE
-/// TABLE AS: the entry, its comment and its index go to remaining.yaml,
-/// and the warning tells what to do
+/// Without --resolve-create-as, pull does not connect, even when the
+/// environment names a server, and cannot tell the column types of a
+/// CREATE TABLE AS: the entry, its comment and its index go to
+/// remaining.yaml, and the warning tells what to do
 #[test]
 fn create_table_as_without_a_server_stays_in_remaining() {
     let dir = tempfile::tempdir().unwrap();
@@ -560,7 +557,7 @@ fn create_table_as_without_a_server_stays_in_remaining() {
     assert!(
         stderr.contains(
             "Cannot model TABLE test.t: a CREATE TABLE AS needs a server"
-        ) && stderr.contains("change the entry to a CREATE TABLE"),
+        ) && stderr.contains("Give --resolve-create-as"),
         "{stderr}"
     );
     let remaining =
@@ -569,7 +566,7 @@ fn create_table_as_without_a_server_stays_in_remaining() {
     assert!(!dest.join("tables/test/t.yaml").exists());
 }
 
-/// With a server, pull models a CREATE TABLE AS as a plain table with
+/// With --resolve-create-as, pull models a CREATE TABLE AS as a plain table with
 /// the column types of the query, and its comment and its index attach
 /// to it. A query that the server cannot run stays in remaining.yaml.
 /// Needs PostgreSQL in PGHOST/PGPORT/PGUSER; bin/deploy-gates
@@ -587,8 +584,9 @@ fn create_table_as_resolves_on_the_server() {
     // remaining.yaml
     assert!(
         stderr.contains(
-            "Cannot model TABLE test.u: the server cannot run the query of \
-             the CREATE TABLE AS (relation \"test.missing\" does not exist)"
+            "Cannot model TABLE test.u: the server cannot describe the query \
+             of the CREATE TABLE AS (relation \"test.missing\" does not \
+             exist)"
         ),
         "{stderr}"
     );
