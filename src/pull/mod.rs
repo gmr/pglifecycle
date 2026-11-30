@@ -730,9 +730,6 @@ pub struct Assembly {
     /// index entry was seen (pg_dump sorts INDEX before MATERIALIZED
     /// VIEW), replayed after the entry loop completes
     deferred_indexes: Vec<(QualifiedName, models::Index)>,
-    /// PARTITION OF children whose parent table had not yet been
-    /// ingested, replayed after the entry loop completes
-    deferred_partitions: Vec<(QualifiedName, models::TablePartition)>,
     /// ALTER TABLE ... ALTER COLUMN ... SET DEFAULT statements whose
     /// table had not yet been ingested, replayed after the entry loop
     /// completes
@@ -991,7 +988,6 @@ impl Assembly {
             }
         }
         self.apply_deferred_indexes();
-        self.apply_deferred_partitions();
         self.apply_deferred_defaults();
         self.apply_attached_partitions();
         self.apply_default_row_security();
@@ -1014,22 +1010,6 @@ impl Assembly {
         }
     }
 
-    /// Attach PARTITION OF children whose parent table was not yet
-    /// ingested when the child entry was seen; warn for any that
-    /// remain unresolved
-    fn apply_deferred_partitions(&mut self) {
-        for (parent, partition) in
-            std::mem::take(&mut self.deferred_partitions)
-        {
-            match self.find_table(&parent) {
-                Some(table) => {
-                    table.partitions.get_or_insert_default().push(partition);
-                }
-                None => log::warn!("Partition of unknown table {parent}"),
-            }
-        }
-    }
-
     /// Attach column defaults (`ALTER TABLE ... ALTER COLUMN ... SET
     /// DEFAULT`) whose table was not yet ingested when the statement
     /// was seen; warn for any that remain unresolved
@@ -1046,10 +1026,12 @@ impl Assembly {
         }
     }
 
-    /// Fold `ATTACH PARTITION` children into their parent tables: move
-    /// each child's bounds (and any table comment picked up during the
-    /// entry loop) into the parent's `partitions`, then drop the child's
-    /// standalone table so partitions are modeled only under the parent
+    /// Fold `ATTACH PARTITION` and `PARTITION OF` children into their
+    /// parent tables: move each child's bounds (and any table comment
+    /// picked up during the entry loop) into the parent's `partitions`,
+    /// then drop the child's standalone table so partitions are modeled
+    /// only under the parent. A child with properties of its own stays
+    /// a table; a `PARTITION OF` child gets its columns from the parent
     fn apply_attached_partitions(&mut self) {
         let attaches = std::mem::take(&mut self.attached_partitions);
         if attaches.is_empty() {
@@ -1057,6 +1039,8 @@ impl Assembly {
         }
         let mut removed = std::collections::HashSet::new();
         let mut folds = Vec::with_capacity(attaches.len());
+        // kept PARTITION OF children, which have no columns yet
+        let mut bare = Vec::new();
         for (parent, mut partition) in attaches {
             let key = (partition.schema.clone(), partition.name.clone());
             match self.table_index.get(&key).and_then(|&i| self.tables.get(i))
@@ -1066,6 +1050,9 @@ impl Assembly {
                 // parent's partitions, modeled by its bounds
                 Some(child) if child.has_own_partition_properties() => {
                     partition.attached = Some(true);
+                    if child.columns.is_none() {
+                        bare.push((key, parent.clone()));
+                    }
                 }
                 Some(child) => {
                     if partition.comment.is_none() {
@@ -1090,6 +1077,14 @@ impl Assembly {
             !removed.contains(&(t.schema.clone(), t.name.clone()))
         });
         self.rebuild_table_index();
+        for (key, parent) in bare {
+            let columns = self.find_table(&parent).and_then(|p| {
+                p.columns.as_ref().map(|c| partition_columns(c))
+            });
+            if let Some(&i) = self.table_index.get(&key) {
+                self.tables[i].columns = columns;
+            }
+        }
         for (parent, partition) in folds {
             match self.find_table(&parent) {
                 Some(table) => {
@@ -1222,19 +1217,6 @@ impl Assembly {
                     self.tables.len(),
                 );
                 self.tables.push(*table);
-            }
-            Statement::CreateTablePartition { parent, partition } => {
-                match self.find_table(&parent) {
-                    Some(table) => {
-                        table
-                            .partitions
-                            .get_or_insert_default()
-                            .push(partition);
-                    }
-                    None => {
-                        self.deferred_partitions.push((parent, partition));
-                    }
-                }
             }
             Statement::AttachPartition { parent, partition } => {
                 self.attached_partitions.push((parent, partition));
@@ -3258,6 +3240,27 @@ fn cancel_revokes(statements: Vec<Statement>) -> Vec<Statement> {
         .collect()
 }
 
+/// The columns that CREATE TABLE ... PARTITION OF makes in a partition
+/// from its parent: the name, type, NOT NULL, collation, default and
+/// generation expression. The other column properties stay with the
+/// parent.
+fn partition_columns(parent: &[models::Column]) -> Vec<models::Column> {
+    parent
+        .iter()
+        .map(|c| models::Column {
+            not_null_constraint: None,
+            check_constraint: None,
+            storage: None,
+            compression: None,
+            statistics: None,
+            options: None,
+            comment: None,
+            security_labels: None,
+            ..c.clone()
+        })
+        .collect()
+}
+
 /// Set a table column's default expression. A column the table does
 /// not declare locally is an inherited one — an inheritance child gets
 /// its columns from its parents, so pg_dump has no column entry to
@@ -4739,8 +4742,8 @@ mod tests {
     #[test]
     fn merges_partition_children() {
         // the child entry (events_2024) sorts before its parent
-        // (events) in this dump, exercising the deferred-partition
-        // retry path the same way deferred indexes are exercised
+        // (events) in this dump; the fold after the entry loop finds
+        // the parent all the same
         let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
         add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
         add(
@@ -4771,6 +4774,84 @@ mod tests {
             partitions[0].for_values_from,
             Some(serde_json::json!("2024-01-01"))
         );
+    }
+
+    #[test]
+    fn keeps_partition_of_children_with_own_properties() {
+        // a PARTITION OF child is a table like an attached one: entries
+        // that follow it (an index, a comment) find it, and one with
+        // properties of its own stays a table, attached to its parent
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "events",
+            "CREATE TABLE test.events (id bigint NOT NULL, ts timestamp) \
+             PARTITION BY RANGE (ts);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "events_2024",
+            "CREATE TABLE test.events_2024 PARTITION OF test.events \
+             FOR VALUES FROM ('2024-01-01') TO ('2025-01-01') \
+             WITH (fillfactor=90);",
+        );
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "events_default",
+            "CREATE TABLE test.events_default PARTITION OF test.events \
+             DEFAULT;",
+        );
+        add(
+            &mut dump,
+            OT::Index,
+            "test",
+            "events_2024_id",
+            "CREATE UNIQUE INDEX events_2024_id ON test.events_2024 \
+             USING btree (id);",
+        );
+        add(
+            &mut dump,
+            OT::Comment,
+            "test",
+            "TABLE events_default",
+            "COMMENT ON TABLE test.events_default IS 'Other events';",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        assert!(assembly.remaining.is_empty(), "{:?}", assembly.remaining);
+        let names: Vec<_> =
+            assembly.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["events", "events_2024"]);
+        let child = &assembly.tables[1];
+        assert_eq!(child.indexes.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            child
+                .storage_parameters
+                .as_ref()
+                .map(|p| p["fillfactor"].clone()),
+            Some(serde_json::json!("90"))
+        );
+        let columns: Vec<_> = child
+            .columns
+            .iter()
+            .flatten()
+            .map(|c| (c.name.as_str(), c.nullable))
+            .collect();
+        assert_eq!(columns, [("id", Some(false)), ("ts", None)]);
+        let partitions = assembly.tables[0].partitions.as_ref().unwrap();
+        assert_eq!(partitions[0].name, "events_2024");
+        assert_eq!(partitions[0].attached, Some(true));
+        assert_eq!(partitions[1].name, "events_default");
+        assert_eq!(partitions[1].attached, None);
+        assert_eq!(partitions[1].default, Some(true));
+        assert_eq!(partitions[1].comment.as_deref(), Some("Other events"));
     }
 
     #[test]
