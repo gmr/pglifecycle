@@ -100,11 +100,28 @@ pub fn render(
             .remaining
             .iter()
             .map(|r| {
+                // a role entry of an archive keeps its password hash,
+                // which is a secret, as in the users/ files
+                let defn = match &r.defn {
+                    Some(sql) if !writer.include_password_hashes => {
+                        crate::ddl::without_role_passwords(sql).or_else(|| {
+                            log::warn!(
+                                "Removed the SQL of a {} entry in {} \
+                                     because it can hold a password; \
+                                     pull with --include-password-hashes",
+                                r.desc,
+                                super::REMAINING_FILE
+                            );
+                            None
+                        })
+                    }
+                    defn => defn.clone(),
+                };
                 json!({
                     "desc": r.desc,
                     "namespace": r.namespace,
                     "tag": r.tag,
-                    "defn": r.defn,
+                    "defn": defn,
                 })
             })
             .collect();

@@ -684,6 +684,34 @@ pub(crate) fn expression_columns(
         .collect()
 }
 
+/// The SQL without the PASSWORD clauses of its role statements, so that
+/// a password hash does not get into the project. None when the SQL
+/// has the word PASSWORD but does not parse, thus it is not safe to
+/// keep.
+pub(crate) fn without_role_passwords(sql: &str) -> Option<String> {
+    if !sql.to_ascii_uppercase().contains("PASSWORD") {
+        return Some(sql.to_string());
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_postgres::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(sql, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut out = sql.to_string();
+    // remove from the end, so the earlier byte offsets stay correct
+    for elem in root.find_all("AlterOptRoleElem").iter().rev() {
+        if elem.has("kw_password") {
+            let start = out[..elem.start_byte()].trim_end().len();
+            out.replace_range(start..elem.end_byte(), "");
+        }
+    }
+    Some(out)
+}
+
 /// Like [`unquote`], but preserves the pseudo-role keyword `PUBLIC` as
 /// the canonical uppercase literal. Use only for role references
 /// (grantees, USER MAPPING subjects) where `PUBLIC` is a keyword rather
