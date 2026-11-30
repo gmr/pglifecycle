@@ -4,7 +4,8 @@
 //! come from the query, and only a server can tell them. With
 //! `--resolve-create-as`, pull makes a temporary view of the query on
 //! the server, in a transaction that it rolls back, and reads the
-//! columns of that view. The query does not run (see [`statement`]).
+//! columns of that view. The query is not planned and does not run
+//! (see [`statement`]).
 //! Then pull replaces the entry with a plain CREATE TABLE of these
 //! columns, thus the table, its comments and its indexes are modeled as
 //! with any other table. The project has the structure of the table
@@ -116,16 +117,11 @@ pub(super) fn resolve(
 /// The psql statement that makes temporary view `n` of the query. The
 /// query comes from the dump, thus pull does not trust it:
 ///
-/// - psql does not read the query: it is only in a dollar quote with a
-///   tag that does not occur in it.
-/// - The server, and not the parser of pull, checks that the query is
-///   one SELECT statement: a cursor for more than one statement, or for
-///   a statement that is not a query, does not open. The cursor opens
-///   before any statement runs, and pull does not fetch from it. To
-///   open the cursor, the server plans the query, and the planner can
-///   call an `IMMUTABLE` function that has constant arguments.
-/// - A view only analyzes the query; it does not plan or run it. The
-///   column names come from pull, quoted, and not from the dump.
+/// - psql does not read the query, and the server checks that it is
+///   one SELECT statement before any statement runs (see
+///   [`view_query::execute`]). The server does not plan or run the
+///   query: a view only analyzes it. The column names come from pull,
+///   quoted, and not from the dump.
 /// - A statement timeout limits each statement, and the transaction is
 ///   rolled back (see [`view_query::run_each`]).
 fn statement(n: usize, parts: &CreateAs) -> String {
@@ -140,22 +136,12 @@ fn statement(n: usize, parts: &CreateAs) -> String {
         ),
         None => String::new(),
     };
-    let query = &parts.query;
-    // the dollar quotes hold the query and the column names; no tag
-    // occurs in them. A line break comes before each closing tag, thus
-    // the end of the query and the closing tag do not make one more tag
-    // together (as in `SELECT 1 AS foo$pgl_q`)
-    let text = format!("{query}{columns}");
-    let inner = view_query::dollar_tag(&text, "pgl_q");
-    let outer = view_query::dollar_tag(&text, "pgl_o");
     format!(
-        "SET LOCAL statement_timeout = '30s';\n\
-         DO {outer} DECLARE c pg_catalog.refcursor; \
-         q pg_catalog.text := {inner}{query}\n{inner}; \
-         cols pg_catalog.text := {inner}{columns}\n{inner}; \
-         BEGIN OPEN c FOR EXECUTE q; CLOSE c; \
-         EXECUTE 'CREATE TEMP VIEW pglifecycle_ctas_{n}' || cols || ' AS ' || q; \
-         END {outer};"
+        "SET LOCAL statement_timeout = '30s';\n{}",
+        view_query::execute(&format!(
+            "CREATE TEMP VIEW pglifecycle_ctas_{n}{columns} AS {}\n",
+            parts.query
+        ))
     )
 }
 
@@ -264,14 +250,13 @@ mod tests {
         let statement = statement(4, &parts);
         assert_eq!(
             statement,
-            "SET LOCAL statement_timeout = '30s';\n\
-             DO $pgl_o1$ DECLARE c pg_catalog.refcursor; \
-             q pg_catalog.text := $pgl_q1$SELECT 1 AS \"$pgl_o$\"\n\
-             \\! echo pwned\n$pgl_q1$; \
-             cols pg_catalog.text := $pgl_q1$ (\"a$pgl_q$\", \"it's\")\n$pgl_q1$; \
-             BEGIN OPEN c FOR EXECUTE q; CLOSE c; \
-             EXECUTE 'CREATE TEMP VIEW pglifecycle_ctas_4' || cols || ' AS ' \
-             || q; END $pgl_o1$;"
+            format!(
+                "SET LOCAL statement_timeout = '30s';\n{}",
+                view_query::execute(
+                    "CREATE TEMP VIEW pglifecycle_ctas_4 (\"a$pgl_q$\", \
+                     \"it's\") AS SELECT 1 AS \"$pgl_o$\"\n\\! echo pwned\n"
+                )
+            )
         );
         // the end of the query and a closing tag do not make one more tag
         for name in ["pgl_q", "pgl_o"] {
@@ -319,16 +304,7 @@ mod tests {
                 (statement(n, &parts), columns_of(n))
             })
             .collect();
-        let conn = cli::Connection {
-            dbname: None,
-            host: None,
-            port: None,
-            username: None,
-            no_password: true,
-            password: false,
-            role: None,
-        };
-        let results = view_query::run_each(&items, &conn).unwrap();
+        let results = view_query::run_each(&items, &conn()).unwrap();
         for result in &results[..3] {
             let Err((reason, _)) = result else {
                 panic!("{result:?}");
@@ -338,7 +314,7 @@ mod tests {
         let Err((reason, _)) = &results[3] else {
             panic!("{:?}", results[3]);
         };
-        assert_eq!(reason, "cannot open COPY query as cursor");
+        assert_eq!(reason, "syntax error at or near \"COPY\"");
         assert_eq!(
             results[4],
             Ok(String::from("a integer,\n    b timestamp with time zone"))
@@ -357,5 +333,50 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&check.stdout).trim(), "t");
+    }
+
+    /// The server does not plan the query: the planner calls an
+    /// `IMMUTABLE` function that has constant arguments, and this one
+    /// gives an error when it is called. Needs PostgreSQL in PGHOST,
+    /// PGPORT and PGUSER; bin/deploy-gates runs it
+    #[test]
+    #[ignore = "needs a PostgreSQL server; bin/deploy-gates runs it"]
+    fn the_server_does_not_plan_the_query() {
+        let psql = |sql: &str| {
+            let status = std::process::Command::new("psql")
+                .args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{sql}");
+        };
+        psql(
+            "CREATE OR REPLACE FUNCTION public.pglifecycle_planned(integer) \
+             RETURNS integer IMMUTABLE LANGUAGE plpgsql AS \
+             $$BEGIN RAISE EXCEPTION 'planned'; END$$",
+        );
+        let parts = CreateAs {
+            head: String::new(),
+            columns: None,
+            tail: String::new(),
+            query: String::from("SELECT public.pglifecycle_planned(1) AS a"),
+        };
+        let results = view_query::run_each(
+            &[(statement(0, &parts), columns_of(0))],
+            &conn(),
+        );
+        psql("DROP FUNCTION public.pglifecycle_planned(integer)");
+        assert_eq!(results.unwrap(), [Ok(String::from("a integer"))]);
+    }
+
+    fn conn() -> cli::Connection {
+        cli::Connection {
+            dbname: None,
+            host: None,
+            port: None,
+            username: None,
+            no_password: true,
+            password: false,
+            role: None,
+        }
     }
 }

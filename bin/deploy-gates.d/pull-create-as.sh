@@ -9,5 +9,5 @@
 cargo test --quiet --test pull -- --ignored --exact \
     create_table_as_resolves_on_the_server
 cargo test --quiet --lib -- --ignored \
-    pull::create_as::tests::the_server_refuses_a_smuggled_statement
+    pull::create_as::tests::the_server_
 echo "Convergence gate passed: pull resolves a CREATE TABLE AS"
