@@ -295,6 +295,15 @@ CREATE TABLE hashed_events_0 PARTITION OF hashed_events
 CREATE TABLE hashed_events_1 PARTITION OF hashed_events
     FOR VALUES WITH (MODULUS 2, REMAINDER 1);
 
+-- A foreign key on a partitioned table. PostgreSQL refuses ONLY for
+-- it, so build must add it without ONLY, as pg_dump does.
+CREATE TABLE user_events (
+    user_id UUID NOT NULL REFERENCES users (id)
+) PARTITION BY HASH (user_id);
+
+CREATE TABLE user_events_0 PARTITION OF user_events
+    FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+
 -- `toast.`-prefixed storage parameters, which the storage_parameters
 -- property-name pattern used to reject for the dot.
 CREATE TABLE audited_documents (
