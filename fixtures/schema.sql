@@ -295,6 +295,15 @@ CREATE TABLE hashed_events_0 PARTITION OF hashed_events
 CREATE TABLE hashed_events_1 PARTITION OF hashed_events
     FOR VALUES WITH (MODULUS 2, REMAINDER 1);
 
+-- A foreign key on a partitioned table. PostgreSQL refuses ONLY for
+-- it, so build must add it without ONLY, as pg_dump does.
+CREATE TABLE user_events (
+    user_id UUID NOT NULL REFERENCES users (id)
+) PARTITION BY HASH (user_id);
+
+CREATE TABLE user_events_0 PARTITION OF user_events
+    FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+
 -- `toast.`-prefixed storage parameters, which the storage_parameters
 -- property-name pattern used to reject for the dot.
 CREATE TABLE audited_documents (
@@ -1146,6 +1155,17 @@ CREATE PROCEDURE "Quoted Schema"."Quoted Proc"() LANGUAGE sql AS $$
  SELECT 1;
 $$;
 COMMENT ON PROCEDURE "Quoted Schema"."Quoted Proc"() IS 'A quoted procedure';
+-- overloads with comments: a comment must name the argument types
+CREATE FUNCTION "Quoted Schema".overloaded(n INTEGER) RETURNS INTEGER
+    LANGUAGE sql IMMUTABLE AS $$
+ SELECT n;
+$$;
+COMMENT ON FUNCTION "Quoted Schema".overloaded(INTEGER) IS 'The integer one';
+CREATE FUNCTION "Quoted Schema".overloaded(t TEXT) RETURNS TEXT
+    LANGUAGE sql IMMUTABLE AS $$
+ SELECT t;
+$$;
+COMMENT ON FUNCTION "Quoted Schema".overloaded(TEXT) IS 'The text one';
 -- routines whose names have "(" or '"': the argument list is the
 -- parenthesized text at the end of a tag, not the text after the
 -- first "("

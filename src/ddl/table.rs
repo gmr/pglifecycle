@@ -141,7 +141,7 @@ pub(crate) fn create_table(
                 &column_def,
                 src,
                 &mut table,
-            ));
+            )?);
         } else if let Some(constraint) =
             element.child_of_kind("TableConstraint")
         {
@@ -173,7 +173,7 @@ pub(crate) fn create_table(
                 &column_options,
                 src,
                 &mut table,
-            ));
+            )?);
         } else if let Some(constraint) =
             element.child_of_kind("TableConstraint")
         {
@@ -260,20 +260,81 @@ pub(crate) fn inherits(node: &Node, src: &str) -> Option<Vec<String>> {
 /// CHECKs of `table`. The column model has no name for its CHECK, and
 /// PostgreSQL keeps a column CHECK as a CHECK of the table. The name
 /// is necessary: a CHECK of a partition merges with the CHECK of the
-/// parent that has the same name.
+/// parent that has the same name. A PRIMARY KEY, UNIQUE or REFERENCES
+/// of the column also goes to `table`, because the column model has
+/// no key.
 fn column_with_named_check(
     node: &Node,
     src: &str,
     table: &mut Table,
-) -> Column {
+) -> Result<Column, String> {
     let mut column = column(node, src);
     // the column keeps the last CHECK that has no name, as column()
     // does; a CHECK with a name goes to the table
     column.check_constraint = None;
+    // DEFERRABLE, INITIALLY and ENFORCED follow a column REFERENCES as
+    // separate qualifiers; they change the foreign key just before them
+    let mut after_fk = false;
     for qual in node.find_all("ColConstraint") {
+        if let Some(attr) = qual.child_of_kind("ConstraintAttr") {
+            if after_fk
+                && let Some(fk) =
+                    table.foreign_keys.as_mut().and_then(|f| f.last_mut())
+            {
+                if attr.has("kw_deferrable") {
+                    fk.deferrable = Some(!attr.has("kw_not"));
+                } else if attr.has("kw_initially") {
+                    fk.initially_deferred = Some(attr.has("kw_deferred"));
+                } else if attr.has("kw_enforced") {
+                    fk.enforced = Some(!attr.has("kw_not"));
+                }
+            }
+            continue;
+        }
         let Some(elem) = qual.child_of_kind("ColConstraintElem") else {
             continue;
         };
+        let name = qual.child_of_kind("name").map(|n| unquote(n.text(src)));
+        // a column PRIMARY KEY or UNIQUE is the table constraint on
+        // that one column, as PostgreSQL keeps it
+        let key = |name| {
+            let mut key = constraint_columns(&elem, src, &name);
+            if let ConstraintColumns::Columns(columns)
+            | ConstraintColumns::Detailed { columns, .. } = &mut key
+            {
+                columns.push(column.name.clone());
+            }
+            key
+        };
+        // USING INDEX TABLESPACE of the key: the same first-value-wins
+        // rule as the table-level constraint
+        if table.index_tablespace.is_none() {
+            table.index_tablespace = elem
+                .find("OptConsTableSpace")
+                .and_then(|n| n.find("name"))
+                .map(|n| unquote(n.text(src)));
+        }
+        if elem.child_of_kind("kw_primary").is_some() {
+            let key = TableConstraint::PrimaryKey(key(name.clone()));
+            apply_constraint(table, name, key);
+            continue;
+        }
+        if elem.child_of_kind("kw_unique").is_some() {
+            let key = TableConstraint::Unique(key(name.clone()));
+            apply_constraint(table, name, key);
+            continue;
+        }
+        // a column REFERENCES is the table-level FOREIGN KEY on that
+        // one column. Without a name, the loader sets the one that
+        // PostgreSQL generates, as for the table-level form.
+        after_fk = elem.child_of_kind("kw_references").is_some();
+        if after_fk {
+            let mut fk =
+                foreign_key(&elem, src, name.clone().unwrap_or_default())?;
+            fk.columns.push(column.name.clone());
+            apply_constraint(table, name, TableConstraint::ForeignKey(fk));
+            continue;
+        }
         if elem.child_of_kind("kw_check").is_none() {
             continue;
         }
@@ -281,12 +342,12 @@ fn column_with_named_check(
             continue;
         };
         let expression = expr.text(src).to_string();
-        match qual.child_of_kind("name") {
+        match name {
             Some(name) => table
                 .check_constraints
                 .get_or_insert_default()
                 .push(CheckConstraint {
-                    name: unquote(name.text(src)),
+                    name,
                     expression,
                     enforced: None,
                     not_valid: None,
@@ -294,7 +355,7 @@ fn column_with_named_check(
             None => column.check_constraint = Some(expression),
         }
     }
-    column
+    Ok(column)
 }
 
 pub(crate) fn column(node: &Node, src: &str) -> Column {
@@ -1088,8 +1149,10 @@ fn foreign_key(
         .and_then(|n| n.child_of_kind("optionalPeriodName"))
         .and_then(|n| n.child_of_kind("columnElem"))
         .map(|n| unquote(n.text(src)));
+    // a column REFERENCES has opt_column_list, without PERIOD
     let ref_columns: Vec<String> = elem
         .child_of_kind("opt_column_and_period_list")
+        .or_else(|| elem.child_of_kind("opt_column_list"))
         .and_then(|n| n.child_of_kind("columnList"))
         .map(|n| column_elems(&n, src))
         .unwrap_or_default();
@@ -1619,6 +1682,78 @@ mod tests {
             table.unique_constraints,
             Some(vec![ConstraintColumns::Columns(vec!["total".into()])])
         );
+    }
+
+    /// A column PRIMARY KEY or UNIQUE is the same table constraint as
+    /// the table-level form, so pull keeps it (#265)
+    #[test]
+    fn parses_column_primary_key_and_unique() {
+        let statement = parse_one(
+            "CREATE TABLE s.t (\n\
+             id serial PRIMARY KEY,\n\
+             a text UNIQUE,\n\
+             b text CONSTRAINT b_uq UNIQUE NULLS NOT DISTINCT,\n\
+             c text CONSTRAINT t_c_key UNIQUE\n\
+             );",
+        );
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected CreateTable")
+        };
+        assert_eq!(
+            table.primary_key,
+            Some(ConstraintColumns::Columns(vec!["id".into()]))
+        );
+        assert_eq!(
+            table.unique_constraints,
+            Some(vec![
+                ConstraintColumns::Columns(vec!["a".into()]),
+                ConstraintColumns::Detailed {
+                    name: Some("b_uq".into()),
+                    columns: vec!["b".into()],
+                    include: None,
+                    nulls_not_distinct: Some(true),
+                    without_overlaps: None,
+                },
+                ConstraintColumns::Columns(vec!["c".into()]),
+            ])
+        );
+    }
+
+    /// A column REFERENCES is the same foreign key as the table-level
+    /// form, so pull keeps it (#273)
+    #[test]
+    fn parses_column_references() {
+        let statement = parse_one(
+            "CREATE TABLE s.c (\n\
+             id int,\n\
+             p_id int REFERENCES s.p(id) ON DELETE CASCADE,\n\
+             q int CONSTRAINT c_q_fk REFERENCES s.q MATCH FULL \
+             DEFERRABLE INITIALLY DEFERRED NOT ENFORCED\n\
+             );",
+        );
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected CreateTable")
+        };
+        let fks = table.foreign_keys.expect("foreign keys");
+        assert_eq!(fks.len(), 2);
+        // no name: the loader sets the generated `c_p_id_fkey`, as for
+        // a table-level FOREIGN KEY without a name
+        assert_eq!(fks[0].name, "");
+        assert_eq!(fks[0].columns, vec!["p_id"]);
+        assert_eq!(fks[0].references.name, "s.p");
+        assert_eq!(fks[0].references.columns, vec!["id"]);
+        assert_eq!(fks[0].on_delete, Some("CASCADE".into()));
+        assert_eq!(fks[0].deferrable, None);
+        assert_eq!(fks[1].name, "c_q_fk");
+        assert_eq!(fks[1].columns, vec!["q"]);
+        assert_eq!(fks[1].references.name, "s.q");
+        assert!(fks[1].references.columns.is_empty());
+        assert_eq!(fks[1].match_type, Some("FULL".into()));
+        assert_eq!(fks[1].deferrable, Some(true));
+        assert_eq!(fks[1].initially_deferred, Some(true));
+        assert_eq!(fks[1].enforced, Some(false));
+        assert_eq!(table.name, "c");
+        assert_eq!(table.schema, "s");
     }
 
     #[test]
@@ -2512,6 +2647,19 @@ mod tests {
             "CREATE TABLE test.t (\n\
              id int,\n\
              CONSTRAINT t_pkey PRIMARY KEY (id) USING INDEX TABLESPACE fast\n\
+             );",
+        );
+        let Statement::CreateTable(table) = statement else {
+            panic!("expected CreateTable")
+        };
+        assert_eq!(table.index_tablespace, Some("fast".into()));
+    }
+
+    #[test]
+    fn parses_column_primary_key_index_tablespace() {
+        let statement = parse_one(
+            "CREATE TABLE test.t (\n\
+             id int PRIMARY KEY USING INDEX TABLESPACE fast\n\
              );",
         );
         let Statement::CreateTable(table) = statement else {

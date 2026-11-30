@@ -571,6 +571,71 @@ fn table_access_method_comes_from_a_using_clause() {
     assert!(!table.contains("access_method"), "{table}");
 }
 
+/// A 1.x build writes a column PRIMARY KEY or UNIQUE inline in the
+/// CREATE TABLE entry; pull keeps it as the table constraint (#265)
+#[test]
+fn column_primary_key_and_unique_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    fixture_archive(&archive);
+    let mut dump = libpgdump::load(&archive).expect("load archive");
+    common::add(
+        &mut dump,
+        libpgdump::ObjectType::Table,
+        "test",
+        "keyed",
+        "CREATE TABLE test.keyed (id serial PRIMARY KEY, a text UNIQUE);",
+    );
+    dump.save(&archive).expect("save archive");
+    let dest = dir.path().join("project");
+    pull_command(&archive, &dest, false);
+    let table =
+        std::fs::read_to_string(dest.join("tables/test/keyed.yaml")).unwrap();
+    assert!(table.contains("primary_key:\n- id\n"), "{table}");
+    assert!(table.contains("unique_constraints:\n- - a\n"), "{table}");
+}
+
+/// Hand-written SQL, such as a 1.x archive, can put a REFERENCES in
+/// the column; pull keeps it as the table's foreign key (#273)
+#[test]
+fn column_references_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    fixture_archive(&archive);
+    let mut dump = libpgdump::load(&archive).expect("load archive");
+    common::add(
+        &mut dump,
+        libpgdump::ObjectType::Table,
+        "test",
+        "c",
+        "CREATE TABLE test.c (\n    id int,\n    \
+         p_id int REFERENCES test.users(id) ON DELETE CASCADE,\n    \
+         q int CONSTRAINT c_q_fk REFERENCES test.users\n);",
+    );
+    dump.save(&archive).expect("save archive");
+    let dest = dir.path().join("project");
+    pull_command(&archive, &dest, false);
+    let project = project::load(&dest).expect("pulled project must load");
+    let fks = project
+        .inventory
+        .iter()
+        .find_map(|item| match &item.definition {
+            pglifecycle::models::Definition::Table(t) if t.name == "c" => {
+                t.foreign_keys.clone()
+            }
+            _ => None,
+        })
+        .expect("foreign keys");
+    let names: Vec<_> = fks.iter().map(|fk| fk.name.as_str()).collect();
+    assert_eq!(names, ["c_p_id_fkey", "c_q_fk"]);
+    assert_eq!(fks[0].columns, ["p_id"]);
+    assert_eq!(fks[0].on_delete.as_deref(), Some("CASCADE"));
+    assert_eq!(fks[1].columns, ["q"]);
+    assert_eq!(fks[1].references.name, "test.users");
+    // the primary key of test.users, which the statement leaves out
+    assert_eq!(fks[1].references.columns, ["id"]);
+}
+
 /// Without --resolve-create-as, pull does not connect, even when the
 /// environment names a server, and cannot tell the column types of a
 /// CREATE TABLE AS: the entry, its comment and its index go to

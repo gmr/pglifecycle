@@ -110,6 +110,12 @@ const DEVIATIONS: &[(&str, &str, &str)] = &[
     ("MATERIALIZED VIEW", "test", "user_addresses"),
     // deviation 95: the same for a view
     ("VIEW", "test", "user_addresses"),
+    // deviation 142: a routine comment names the full signature
+    (
+        "COMMENT",
+        "test",
+        "utf8_to_latin1(integer, integer, cstring, internal, integer)",
+    ),
 ];
 
 /// Deviation 17: entries whose *drop* statement was corrected, with
@@ -331,6 +337,15 @@ const CORRECTED: &[(&str, &str, &str, &str)] = &[
     ),
     // deviation 95: one `;` at the end, also asserted below
     ("VIEW", "test", "user_addresses", "country = 'US';\n"),
+    // deviation 142
+    (
+        "COMMENT",
+        "test",
+        "utf8_to_latin1(integer, integer, cstring, internal, integer)",
+        "COMMENT ON FUNCTION test.utf8_to_latin1(IN source_encoding_id \
+         INTEGER, IN destination_encoding_id INTEGER, IN source CSTRING, \
+         IN destination INTERNAL, IN source_length INTEGER) IS",
+    ),
 ];
 
 /// (tag, comment) for COMMENT ON COLUMN entries: build now emits these
@@ -1091,7 +1106,9 @@ const OUTSIDE_CORRECTED: &[(&str, &str, &str, &str, &str)] = &[
         "COMMENT",
         "test",
         "f(x)",
-        "COMMENT ON FUNCTION test.\"f(x)\" IS $$Parentheses$$;\n;\n",
+        // deviation 142: the comment names the signature
+        "COMMENT ON FUNCTION test.\"f(x)\"(IN integer) IS \
+         $$Parentheses$$;\n;\n",
         "",
     ),
     (
@@ -1113,7 +1130,9 @@ const OUTSIDE_CORRECTED: &[(&str, &str, &str, &str, &str)] = &[
         "COMMENT",
         "test",
         "g\"(y",
-        "COMMENT ON FUNCTION test.\"g\"\"(y\" IS $$A quote$$;\n;\n",
+        // deviation 142: the comment names the signature
+        "COMMENT ON FUNCTION test.\"g\"\"(y\"(IN text) IS \
+         $$A quote$$;\n;\n",
         "",
     ),
     (
@@ -2751,4 +2770,44 @@ fn renders_the_replication_option() {
     ] {
         assert!(defns.contains(&expected), "{expected:?} in {defns:?}");
     }
+}
+
+/// Deviation 138: a routine body that holds `$$` renders inside the
+/// `$c1$` dollar quote. The Python always used `$$`, so the quote ended
+/// early and the body did not parse.
+#[test]
+fn quotes_a_routine_body_that_holds_dollar_quotes() {
+    let body = "BEGIN\n  RETURN $$subscribed$$;\nEND;";
+    let inventory = vec![Item {
+        id: 0,
+        desc: ObjectType::Function,
+        definition: Definition::Function(
+            serde_json::from_value(serde_json::json!({
+                "name": "quoted", "schema": "test", "owner": "postgres",
+                "returns": "text", "language": "plpgsql",
+                "definition": body,
+            }))
+            .unwrap(),
+        ),
+        dependencies: BTreeSet::new(),
+    }];
+    let project = project::Project {
+        name: "dollar_quote".into(),
+        superuser: "postgres".into(),
+        default_schema: "public".into(),
+        path: std::path::PathBuf::new(),
+        settings: Default::default(),
+        inventory,
+    };
+    let dump = build::assemble(&project).unwrap().dump;
+    let defn = dump
+        .entries()
+        .iter()
+        .find(|e| e.desc.as_str() == "FUNCTION")
+        .and_then(|e| e.defn.as_deref())
+        .unwrap();
+    assert!(
+        defn.ends_with(&format!(" AS $c1$\n{body}\n$c1$;\n")),
+        "unexpected CREATE: {defn}"
+    );
 }
