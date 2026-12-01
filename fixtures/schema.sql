@@ -1135,6 +1135,12 @@ CREATE TABLE test.bound_labels_null PARTITION OF test.bound_labels
 CREATE TABLE test.bound_rates (r NUMERIC) PARTITION BY LIST (r);
 CREATE TABLE test.bound_rates_1 PARTITION OF test.bound_rates
     FOR VALUES IN (1.50, 2);
+-- A text RANGE bound 'MAXVALUE' is text, not the MAXVALUE keyword
+CREATE TABLE test.bound_names (n TEXT) PARTITION BY RANGE (n);
+CREATE TABLE test.bound_names_a PARTITION OF test.bound_names
+    FOR VALUES FROM (MINVALUE) TO ('MAXVALUE');
+CREATE TABLE test.bound_names_b PARTITION OF test.bound_names
+    FOR VALUES FROM ('MAXVALUE') TO (MAXVALUE);
 
 -- Grants on a schema and on objects whose names need quoting: the ACL
 -- keys hold each name as it is, and build quotes it

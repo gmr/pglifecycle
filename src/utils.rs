@@ -488,6 +488,12 @@ pub(crate) fn is_generated_name(
     })
 }
 
+/// Whether `s` is the RANGE partition bound keyword `MINVALUE` or
+/// `MAXVALUE`
+pub(crate) fn is_range_keyword(s: &str) -> bool {
+    s.eq_ignore_ascii_case("MINVALUE") || s.eq_ignore_ascii_case("MAXVALUE")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
