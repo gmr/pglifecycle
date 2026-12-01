@@ -950,6 +950,24 @@ fn outside_items() -> Vec<Item> {
                 .unwrap(),
             ),
         ),
+        // deviation 144: a child that inherits the separate default of
+        // tickets
+        Item {
+            dependencies: [7].into(),
+            ..item(
+                34,
+                ObjectType::Table,
+                Definition::Table(
+                    serde_json::from_value(serde_json::json!({
+                        "name": "ticket_stubs",
+                        "schema": "test",
+                        "owner": "postgres",
+                        "parents": ["test.tickets"],
+                    }))
+                    .unwrap(),
+                ),
+            )
+        },
         // deviation 145
         item(
             32,
@@ -1106,6 +1124,18 @@ const OUTSIDE_CORRECTED: &[(&str, &str, &str, &str, &str)] = &[
         "ALTER TABLE ONLY test.tickets ALTER COLUMN n SET DEFAULT \
          test.next_ticket();\n",
         "ALTER TABLE ONLY test.tickets ALTER COLUMN n DROP DEFAULT;\n",
+    ),
+    // deviation 144: the child gets its own DEFAULT entry for the
+    // default that it inherits, as pg_dump writes it. The Python wrote
+    // none, and the child, created before the entry of tickets, had no
+    // default
+    (
+        "DEFAULT",
+        "test",
+        "ticket_stubs n",
+        "ALTER TABLE ONLY test.ticket_stubs ALTER COLUMN n SET DEFAULT \
+         test.next_ticket();\n",
+        "ALTER TABLE ONLY test.ticket_stubs ALTER COLUMN n DROP DEFAULT;\n",
     ),
     (
         "CHECK CONSTRAINT",
@@ -1778,6 +1808,12 @@ fn corrects_objects_outside_the_test_project() {
         deps.sort_unstable();
         assert_eq!(deps, [table, function], "{desc} {tag} dependencies");
     }
+    // deviation 144: the DEFAULT entry of the child comes after the
+    // child and the function
+    let (stubs, _) = id("TABLE", "ticket_stubs");
+    let (_, mut deps) = id("DEFAULT", "ticket_stubs n");
+    deps.sort_unstable();
+    assert_eq!(deps, [function, stubs], "ticket_stubs n dependencies");
     for (desc, tag, defns) in OUTSIDE_SETTINGS {
         let settings: Vec<&str> = output
             .dump
