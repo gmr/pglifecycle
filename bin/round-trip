@@ -161,6 +161,40 @@ else
     exit 1
 fi
 
+# A hand-written child that inherits a sequence default and has no
+# column_defaults of its own (issue #274). pull always writes the
+# child's default, so the diff above cannot see this. CREATE TABLE
+# copies the parent's default only when it creates the child, so the
+# child must restore after the parent's split DEFAULT entry.
+child="${WORKDIR}/inherit/tables/test/ticket_archive.yaml"
+if [ -f "${WORKDIR}/project/tables/test/ticket_archive.yaml" ]; then
+    echo "==> Inherited sequence default: build, restore"
+    cp -R "${WORKDIR}/project" "${WORKDIR}/inherit"
+    cat > "${child}" <<'YAML'
+---
+name: ticket_archive
+schema: test
+owner: postgres
+parents:
+- test.ticket_queue
+YAML
+    ./target/debug/pglifecycle build "${WORKDIR}/inherit" \
+        "${WORKDIR}/inherit.dump"
+    bin/drop-database "${RESTORED_DB}"
+    psql -d postgres -q -c "CREATE DATABASE ${RESTORED_DB}"
+    pg_restore -d "${RESTORED_DB}" --no-owner --exit-on-error \
+        "${WORKDIR}/inherit.dump"
+    default="$(psql -d "${RESTORED_DB}" -tA -v ON_ERROR_STOP=1 -c \
+        "SELECT column_default FROM information_schema.columns
+          WHERE table_name = 'ticket_archive' AND column_name = 'id'")"
+    if [ -z "${default}" ]; then
+        echo "Inherited default gate FAILED: ticket_archive.id has" \
+            "no default" >&2
+        exit 1
+    fi
+    echo "Inherited default gate passed: ticket_archive.id has ${default}"
+fi
+
 # The settings of the database, and of a role in the database, are not
 # in a dump without --create, so the diff above does not see them.
 # pg_restore restores the DATABASE PROPERTIES entry only with --create,

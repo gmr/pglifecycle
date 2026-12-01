@@ -144,7 +144,8 @@ CREATE TABLE calibrated_readings (
 -- the parent's nextval() default into its own DEFAULT entry, and
 -- CREATE TABLE copies a parent's default only when the child is
 -- created, so the child must restore after that entry or its id has
--- no default.
+-- no default. bin/round-trip removes the child's own default from
+-- the pulled project to test this.
 CREATE TABLE ticket_queue (
     id    SERIAL,
     label TEXT
