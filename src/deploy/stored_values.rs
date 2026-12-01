@@ -440,12 +440,15 @@ fn child_shape(create: &str, n: usize, p: &TablePartition) -> bool {
 }
 
 /// Whether `sql` has a string literal that the server reads as a time
-/// at the time it reads it, such as `'now'` or `' Today '`
+/// at the time it reads it: a word of the literal is `now`, `today`,
+/// `tomorrow` or `yesterday`, such as `' Today '` or `'today 12:00'`
 fn time_literal(sql: &str) -> bool {
     sql.split('\'').skip(1).step_by(2).any(|text| {
-        ["now", "today", "tomorrow", "yesterday"]
-            .iter()
-            .any(|word| text.trim().eq_ignore_ascii_case(word))
+        text.split_whitespace().any(|part| {
+            ["now", "today", "tomorrow", "yesterday"]
+                .iter()
+                .any(|word| part.eq_ignore_ascii_case(word))
+        })
     })
 }
 
@@ -582,10 +585,18 @@ mod tests {
 
     #[test]
     fn does_not_send_a_time_literal() {
-        for default in ["'now'::text", "' Today '::date", "('NOW'::text)"] {
+        for default in [
+            "'now'::text",
+            "' Today '::date",
+            "('NOW'::text)",
+            "'today 12:00:00'::timestamp",
+            "'Yesterday  noon'::timestamp",
+        ] {
             assert!(default_probe(0, "date", &json!(default)).is_none());
         }
         assert!(default_probe(0, "text", &json!("'nowhere'")).is_some());
+        let fixed = json!("'2024-01-01 12:00'::timestamp");
+        assert!(default_probe(0, "timestamp", &fixed).is_some());
         assert!(default_probe(0, "text", &json!("now()")).is_some());
         let mut p = range_partition();
         p.for_values_to = Some(json!("tomorrow"));
