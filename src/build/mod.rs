@@ -472,6 +472,16 @@
 //!      entry the child has no default. The Python wrote no entry for
 //!      the child. Parents that give different defaults add no entry,
 //!      and a warning. No test-project table inherits.
+//! 145. A RANGE partition bound of a multi-column key renders as its
+//!      values, `FROM (2020, 1)`, and a NULL value of a LIST bound
+//!      renders as NULL. The project schema did not permit a list
+//!      bound in the Python, and a list rendered as `ARRAY[2020, 1]`,
+//!      which PostgreSQL refuses for a key of two columns. Pull kept a
+//!      NULL value as the string `'NULL'`. A RANGE value that is the
+//!      string `'MAXVALUE'` or `'MINVALUE'` with its SQL quotes
+//!      renders as that text literal, not quoted again: pull keeps a
+//!      quoted literal of a keyword text so, apart from the keyword.
+//!      No test-project table has such a partition.
 
 pub(crate) mod acls;
 mod calls;
@@ -493,8 +503,8 @@ use crate::models::{
 use crate::progress;
 use crate::project::{Project, routine_base_name, split_sql_name};
 use crate::utils::{
-    dollar_quote, make_object_name, postgres_value, quote_ident, raw_value,
-    setting_value, user_mapping_subject,
+    dollar_quote, is_range_keyword, make_object_name, postgres_value,
+    quote_ident, raw_value, setting_value, user_mapping_subject,
 };
 
 pub fn build(project: &Project, destination: &Path) -> Result<(), String> {
@@ -5285,11 +5295,26 @@ pub(crate) fn render_partition_for_values(
 }
 
 /// A single RANGE partition bound: `MINVALUE`/`MAXVALUE` render as
-/// bare keywords, everything else through the normal value quoting
+/// bare keywords, `'MINVALUE'`/`'MAXVALUE'` as those text literals, a
+/// list as the values of a multi-column key (`2020, 1`), everything
+/// else through the normal value quoting
 fn render_partition_bound(value: &Value) -> String {
-    match value.as_str() {
-        Some(s) if s.eq_ignore_ascii_case("MINVALUE") => "MINVALUE".into(),
-        Some(s) if s.eq_ignore_ascii_case("MAXVALUE") => "MAXVALUE".into(),
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .map(render_partition_bound)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::String(s) if is_range_keyword(s) => s.to_ascii_uppercase(),
+        // pull keeps a quoted 'MAXVALUE' with its quotes, apart from
+        // the keyword
+        Value::String(s)
+            if s.strip_prefix('\'')
+                .and_then(|t| t.strip_suffix('\''))
+                .is_some_and(is_range_keyword) =>
+        {
+            s.clone()
+        }
         _ => postgres_value(value),
     }
 }
@@ -7080,6 +7105,40 @@ mod tests {
             table_defn(&item, libpgdump::ObjectType::Table, "metrics_2024"),
             "CREATE TABLE test.metrics_2024 PARTITION OF test.metrics FOR \
              VALUES FROM ('2024-01-01') TO (MAXVALUE);\n"
+        );
+    }
+
+    /// The string `minvalue` is the keyword, and `'MAXVALUE'` (with
+    /// its quotes) is the text literal, in a one-column and in a
+    /// multi-column bound
+    #[test]
+    fn renders_quoted_range_keyword_as_text() {
+        let bound = |from: Value, to: Value| {
+            render_partition_for_values(&TablePartition {
+                name: "p".into(),
+                schema: "test".into(),
+                default: None,
+                for_values_in: None,
+                for_values_from: Some(from),
+                for_values_to: Some(to),
+                for_values_with: None,
+                attached: None,
+                comment: None,
+                security_labels: None,
+            })
+        };
+        assert_eq!(
+            bound(json!("minvalue"), json!("'MAXVALUE'")),
+            "FOR VALUES FROM (MINVALUE) TO ('MAXVALUE')"
+        );
+        assert_eq!(
+            bound(json!(["a", "MINVALUE"]), json!(["a", "'maxvalue'"])),
+            "FOR VALUES FROM ('a', MINVALUE) TO ('a', 'maxvalue')"
+        );
+        // only a keyword keeps its quotes, other text is quoted again
+        assert_eq!(
+            bound(json!("'a'"), json!("MAXVALUE")),
+            "FOR VALUES FROM ($$'a'$$) TO (MAXVALUE)"
         );
     }
 

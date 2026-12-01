@@ -340,6 +340,11 @@ revocations:
   attaches has names of its own; PostgreSQL cannot rename either. A
   partition table file that gives no NOT NULL name accepts both.
 
+  In a RANGE bound (`for_values_from`, `for_values_to`), the string
+  `MINVALUE` or `MAXVALUE` (in any case) is the keyword. To give the
+  text `MAXVALUE`, write it with its SQL quotes, `"'MAXVALUE'"`, as
+  `pull` writes it. Other text is written without quotes.
+
 - An index with no `method` is a btree index, as `pull` writes it
   (`method: btree`). `deploy` compares an index without the values
   that `pg_dump` does not write: `unique: false`, `recurse: true`,

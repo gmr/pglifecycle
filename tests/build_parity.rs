@@ -955,7 +955,7 @@ fn outside_items() -> Vec<Item> {
         Item {
             dependencies: [7].into(),
             ..item(
-                32,
+                34,
                 ObjectType::Table,
                 Definition::Table(
                     serde_json::from_value(serde_json::json!({
@@ -968,6 +968,49 @@ fn outside_items() -> Vec<Item> {
                 ),
             )
         },
+        // deviation 145
+        item(
+            32,
+            ObjectType::Table,
+            Definition::Table(
+                serde_json::from_value(serde_json::json!({
+                    "name": "periods",
+                    "schema": "test",
+                    "owner": "postgres",
+                    "columns": [
+                        {"name": "y", "data_type": "integer"},
+                        {"name": "m", "data_type": "integer"},
+                    ],
+                    "partition": {"type": "RANGE", "columns": ["y", "m"]},
+                    "partitions": [{
+                        "name": "periods_2020",
+                        "schema": "test",
+                        "for_values_from": [2020, "MINVALUE"],
+                        "for_values_to": [2021, 1],
+                    }],
+                }))
+                .unwrap(),
+            ),
+        ),
+        item(
+            33,
+            ObjectType::Table,
+            Definition::Table(
+                serde_json::from_value(serde_json::json!({
+                    "name": "flags",
+                    "schema": "test",
+                    "owner": "postgres",
+                    "columns": [{"name": "f", "data_type": "boolean"}],
+                    "partition": {"type": "LIST", "columns": ["f"]},
+                    "partitions": [{
+                        "name": "flags_unset",
+                        "schema": "test",
+                        "for_values_in": [null, false],
+                    }],
+                }))
+                .unwrap(),
+            ),
+        ),
     ]
 }
 
@@ -1397,6 +1440,24 @@ const OUTSIDE_CORRECTED: &[(&str, &str, &str, &str, &str)] = &[
         "SECURITY LABEL FOR dummy ON COLUMN test.named.\"Has Space\" IS \
          $$it's$$;\n",
         "",
+    ),
+    // deviation 145: a bound of a multi-column key is its values, and
+    // a NULL value is NULL. The Python rendered `ARRAY[2020, 1]`
+    (
+        "TABLE",
+        "test",
+        "periods_2020",
+        "CREATE TABLE test.periods_2020 PARTITION OF test.periods FOR \
+         VALUES FROM (2020, MINVALUE) TO (2021, 1);\n",
+        "DROP TABLE IF EXISTS test.periods_2020;\n",
+    ),
+    (
+        "TABLE",
+        "test",
+        "flags_unset",
+        "CREATE TABLE test.flags_unset PARTITION OF test.flags FOR VALUES \
+         IN (null, False);\n",
+        "DROP TABLE IF EXISTS test.flags_unset;\n",
     ),
 ];
 
