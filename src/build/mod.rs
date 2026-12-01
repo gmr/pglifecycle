@@ -906,12 +906,17 @@ impl Builder {
     /// sequence when there is one, and on the functions of the project
     /// that it calls, so pg_restore orders it after them, breaking the
     /// dependency loop the way pg_dump's separate `DEFAULT` TOC entries
-    /// do.
+    /// do. A table that inherits from a table with such entries depends
+    /// on them too: CREATE TABLE copies the parent's defaults only as
+    /// they are when the child is created, and `ALTER TABLE ONLY` does
+    /// not reach a child that exists.
     fn split_column_defaults(
         &mut self,
         project: &Project,
     ) -> Result<(), String> {
         let mut sequence_ids: HashMap<(String, String), i32> = HashMap::new();
+        let mut default_ids: HashMap<(String, String), Vec<i32>> =
+            HashMap::new();
         for item in &project.inventory {
             if let Definition::Sequence(s) = &item.definition
                 && let Some(&id) = self.dump_id_map.get(&item.id)
@@ -991,7 +996,7 @@ impl Builder {
                     "ALTER TABLE ONLY {table} ALTER COLUMN {col} \
                      DROP DEFAULT"
                 )];
-                self.add_entry(
+                let id = self.add_entry(
                     "DEFAULT",
                     &d.schema,
                     &format!("{} {column}", d.name),
@@ -1001,6 +1006,33 @@ impl Builder {
                     &deps,
                     None,
                 )?;
+                default_ids
+                    .entry((d.schema.clone(), d.name.clone()))
+                    .or_default()
+                    .push(id);
+            }
+        }
+        for item in &project.inventory {
+            let Definition::Table(d) = &item.definition else {
+                continue;
+            };
+            let Some(entry) = self
+                .dump_id_map
+                .get(&item.id)
+                .and_then(|id| self.dump.get_entry_mut(*id))
+            else {
+                continue;
+            };
+            for parent in d.parents.iter().flatten() {
+                let (schema, name) = split_sql_name(parent);
+                let schema = if schema.is_empty() {
+                    d.schema.clone()
+                } else {
+                    schema
+                };
+                if let Some(ids) = default_ids.get(&(schema, name)) {
+                    entry.dependencies.extend(ids);
+                }
             }
         }
         Ok(())
@@ -4277,8 +4309,12 @@ pub(crate) fn render_default(value: &Value) -> String {
 /// depend on the sequence while the sequence depends on the table, an
 /// unrestorable cycle.
 fn sequence_backed_default(column: &Column) -> Option<&str> {
-    let default = column.default.as_ref()?.as_str()?;
-    calls_nextval(default).then_some(default)
+    let value = column.default.as_ref()?;
+    let default = value.as_str()?;
+    // a text literal that only contains `nextval(` renders quoted, and
+    // calls nothing
+    (calls_nextval(default) && render_default(value) == default)
+        .then_some(default)
 }
 
 /// Whether `default` calls `nextval`, in any case: a 1.x project
@@ -7229,6 +7265,64 @@ mod tests {
         );
         // a 1.x project writes the function in capitals
         assert_splits_sequence_default("NEXTVAL('test.widgets_id_seq')");
+    }
+
+    /// A child created before its parent's split DEFAULT entry does
+    /// not get the default, so the child table entry depends on it
+    #[test]
+    fn inheriting_child_follows_parent_split_default() {
+        use std::path::PathBuf;
+
+        let mut col = column("id", "integer", true);
+        col.default = Some(json!("nextval('test.widgets_id_seq'::regclass)"));
+        let mut parent = base_table("widgets");
+        parent.columns = Some(vec![col]);
+        // one qualified and one unqualified parent name
+        let mut child = base_table("a_widgets");
+        child.parents = Some(vec!["test.widgets".into()]);
+        let mut other = base_table("b_widgets");
+        other.parents = Some(vec!["widgets".into()]);
+        let project = Project {
+            name: "t".into(),
+            superuser: "postgres".into(),
+            default_schema: "public".into(),
+            path: PathBuf::new(),
+            settings: Default::default(),
+            inventory: vec![
+                table_item(1, parent),
+                table_item(2, child),
+                table_item(3, other),
+            ],
+        };
+        let output = assemble(&project).unwrap();
+        let entries = output.dump.entries();
+        let default_id = entries
+            .iter()
+            .find(|e| e.desc == libpgdump::ObjectType::Default)
+            .expect("a DEFAULT entry")
+            .dump_id;
+        for tag in ["a_widgets", "b_widgets"] {
+            let child = entries
+                .iter()
+                .find(|e| {
+                    e.desc == libpgdump::ObjectType::Table
+                        && e.tag.as_deref() == Some(tag)
+                })
+                .unwrap();
+            assert!(
+                child.dependencies.contains(&default_id),
+                "{tag} should depend on the parent's DEFAULT entry"
+            );
+        }
+    }
+
+    /// A text literal that only contains `NEXTVAL(` is no sequence
+    /// default: it stays inline, quoted
+    #[test]
+    fn nextval_text_literal_stays_inline() {
+        let mut col = column("note", "text", false);
+        col.default = Some(json!("call NEXTVAL(later"));
+        assert_eq!(sequence_backed_default(&col), None);
     }
 
     /// CREATE TABLE leaves out `default`, and a DEFAULT entry that

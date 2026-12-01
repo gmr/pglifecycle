@@ -140,6 +140,18 @@ CREATE TABLE calibrated_readings (
     PRIMARY KEY (taken_at, sensor)
 ) INHERITS (sensor_readings);
 
+-- A child that inherits a sequence default (issue #274). Build splits
+-- the parent's nextval() default into its own DEFAULT entry, and
+-- CREATE TABLE copies a parent's default only when the child is
+-- created, so the child must restore after that entry or its id has
+-- no default.
+CREATE TABLE ticket_queue (
+    id    SERIAL,
+    label TEXT
+);
+
+CREATE TABLE ticket_archive () INHERITS (ticket_queue);
+
 -- Typed table: composite type + CREATE TABLE OF, with an inline
 -- column constraint. `pg_dump` keeps a typed table's constraint inline
 -- in the `CREATE TABLE ... OF type (...)` statement; pull now walks the
