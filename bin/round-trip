@@ -164,8 +164,8 @@ fi
 # A hand-written child that inherits a sequence default and has no
 # column_defaults of its own (issue #274). pull always writes the
 # child's default, so the diff above cannot see this. CREATE TABLE
-# copies the parent's default only when it creates the child, so the
-# child must restore after the parent's split DEFAULT entry.
+# copies the parent's default only when it creates the child, so
+# build writes a DEFAULT entry for the child too (deviation 144).
 child="${WORKDIR}/inherit/tables/test/ticket_archive.yaml"
 if [ -f "${WORKDIR}/project/tables/test/ticket_archive.yaml" ]; then
     echo "==> Inherited sequence default: build, restore"
