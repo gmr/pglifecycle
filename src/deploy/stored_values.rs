@@ -23,8 +23,9 @@
 //! The server evaluates a partition bound when it makes the partition,
 //! thus deploy sends only a bound of literals. It sends a default with
 //! a function call, because the server does not evaluate a default when
-//! it makes a table. It does not send a value with the literal `'now'`,
-//! `'today'`, `'tomorrow'` or `'yesterday'`: the server stores the time
+//! it makes a table. It does not send a date or time value with the
+//! literal `'now'`, `'today'`, `'tomorrow'` or `'yesterday'`: the
+//! server stores the time
 //! when it makes the table, and that time is not the time of the
 //! database value.
 //!
@@ -67,14 +68,18 @@ fn probe(statements: &[&str]) -> String {
 /// The probe for default `default` of a column of type `data_type`, as
 /// build writes the default, and the SQL expression that gives the
 /// stored form. None when the default has a time literal (see
-/// [`time_literal`]) or the statement does not have its shape
+/// [`time_literal`]) and the column or a cast of the default has a date
+/// or time type, or the statement does not have its shape. A text
+/// default such as `'Buy now'` is not a time, thus deploy sends it
 fn default_probe(
     n: usize,
     data_type: &str,
     default: &Value,
 ) -> Option<(String, String)> {
     let default = render_default(default);
-    if time_literal(&default) {
+    if time_literal(&default)
+        && (time_type(data_type) || default.split("::").skip(1).any(time_type))
+    {
         return None;
     }
     let create = format!(
@@ -452,6 +457,15 @@ fn time_literal(sql: &str) -> bool {
     })
 }
 
+/// Whether `sql` starts with a date or time type: `date`, `time`,
+/// `timetz`, `timestamp` or `timestamptz`, with or without a precision
+/// or `with time zone`
+fn time_type(sql: &str) -> bool {
+    let sql = sql.trim_start().to_ascii_lowercase();
+    let sql = sql.strip_prefix("pg_catalog.").unwrap_or(&sql);
+    sql.starts_with("date") || sql.starts_with("time")
+}
+
 /// Whether each value of the bound of `p` is a literal. Build writes a
 /// string as a quoted literal (or MINVALUE or MAXVALUE in a range), and
 /// a number, a boolean or null as it is. A list or an object is not a
@@ -595,6 +609,18 @@ mod tests {
             assert!(default_probe(0, "date", &json!(default)).is_none());
         }
         assert!(default_probe(0, "text", &json!("'nowhere'")).is_some());
+        assert!(default_probe(0, "text", &json!("'Buy now'::text")).is_some());
+        for (data_type, default) in [
+            ("timestamp with time zone", "'now'::text"),
+            ("time(3) without time zone", "'now'::text"),
+            ("timetz", "'now'::text"),
+            ("text", "('now'::timestamp without time zone)::text"),
+        ] {
+            assert!(
+                default_probe(0, data_type, &json!(default)).is_none(),
+                "{data_type} / {default}"
+            );
+        }
         let fixed = json!("'2024-01-01 12:00'::timestamp");
         assert!(default_probe(0, "timestamp", &fixed).is_some());
         assert!(default_probe(0, "text", &json!("now()")).is_some());
