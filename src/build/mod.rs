@@ -482,6 +482,18 @@
 //!      renders as that text literal, not quoted again: pull keeps a
 //!      quoted literal of a keyword text so, apart from the keyword.
 //!      No test-project table has such a partition.
+//! 146. A primary key or unique constraint renders `DEFERRABLE` and
+//!      `INITIALLY DEFERRED` after its `USING INDEX TABLESPACE`. The
+//!      Python model had no deferral for these keys, so a deferrable
+//!      key was built as not deferrable. No test-project key is
+//!      deferrable.
+//! 147. The tablespace name after `TABLESPACE` and `USING INDEX
+//!      TABLESPACE` (table, materialized view, index and key) renders
+//!      as a quoted identifier when it needs quotes, so `fast disk`
+//!      renders as `"fast disk"`. Pull keeps the name without quotes,
+//!      and the Python wrote it as is, which PostgreSQL refuses or
+//!      reads as a different tablespace. A plain name renders as
+//!      before; the test-project tablespace `temp` is plain.
 
 pub(crate) mod acls;
 mod calls;
@@ -2093,7 +2105,7 @@ impl Builder {
         }
         if let Some(tablespace) = &d.tablespace {
             create.push("TABLESPACE".into());
-            create.push(tablespace.clone());
+            create.push(quote_ident(tablespace));
         }
         create.push("AS".into());
         // the entry adds the `;` (deviation 86)
@@ -2839,7 +2851,7 @@ impl Builder {
             }
             if let Some(tablespace) = &d.tablespace {
                 create.push("TABLESPACE".into());
-                create.push(tablespace.clone());
+                create.push(quote_ident(tablespace));
             }
             // column attributes follow the CREATE, as pg_dump writes
             // them
@@ -4660,7 +4672,7 @@ pub(crate) fn render_index(index: &Index, table_name: &str) -> Vec<String> {
     }
     if let Some(tablespace) = &index.tablespace {
         create.push("TABLESPACE".into());
-        create.push(tablespace.clone());
+        create.push(quote_ident(tablespace));
     }
     if let Some(where_clause) = &index.where_clause {
         create.push("WHERE".into());
@@ -5043,10 +5055,13 @@ pub(crate) fn render_foreign_key(fk: &crate::models::ForeignKey) -> String {
 }
 
 /// UNIQUE / PRIMARY KEY constraint rendering
-/// (ports _format_sql_constraint; INCLUDE columns get a proper clause)
+/// (ports _format_sql_constraint; INCLUDE columns get a proper clause).
+/// `tablespace` is the USING INDEX TABLESPACE of the backing index,
+/// which the grammar puts before DEFERRABLE (deviation 146).
 pub(crate) fn render_constraint(
     constraint_type: &str,
     constraint: &ConstraintColumns,
+    tablespace: Option<&str>,
 ) -> String {
     type Parts<'a> = (
         Option<&'a String>,
@@ -5070,6 +5085,7 @@ pub(crate) fn render_constraint(
                 include,
                 nulls_not_distinct,
                 without_overlaps,
+                ..
             } => (
                 name.as_ref(),
                 columns.clone(),
@@ -5105,7 +5121,40 @@ pub(crate) fn render_constraint(
                 .join(", ")
         ));
     }
+    if let Some(tablespace) = tablespace {
+        sql.push(format!(
+            "USING INDEX TABLESPACE {}",
+            quote_ident(tablespace)
+        ));
+    }
+    if let ConstraintColumns::Detailed {
+        deferrable,
+        initially_deferred,
+        ..
+    } = constraint
+    {
+        if *deferrable == Some(true) {
+            sql.push("DEFERRABLE".into());
+        }
+        if *initially_deferred == Some(true) {
+            sql.push("INITIALLY DEFERRED".into());
+        }
+    }
     sql.join(" ")
+}
+
+/// The tablespace for the index that backs a `kind` key on `table`.
+/// The model holds one table-wide `index_tablespace`: the primary key
+/// always takes it, and a unique constraint takes it only when the
+/// table has no primary key
+pub(crate) fn key_tablespace<'a>(
+    table: &'a Table,
+    kind: &str,
+) -> Option<&'a str> {
+    table
+        .index_tablespace
+        .as_deref()
+        .filter(|_| kind == "PRIMARY KEY" || table.primary_key.is_none())
 }
 
 /// UNIQUE / PRIMARY KEY constraints shared by the plain and typed
@@ -5121,20 +5170,18 @@ fn push_table_constraints(
     inner: &mut Vec<String>,
 ) {
     for constraint in table.unique_constraints.as_deref().unwrap_or_default() {
-        let mut sql = render_constraint("UNIQUE", constraint);
-        if table.primary_key.is_none()
-            && let Some(tablespace) = &table.index_tablespace
-        {
-            sql.push_str(&format!(" USING INDEX TABLESPACE {tablespace}"));
-        }
-        inner.push(sql);
+        inner.push(render_constraint(
+            "UNIQUE",
+            constraint,
+            key_tablespace(table, "UNIQUE"),
+        ));
     }
     if let Some(primary_key) = &table.primary_key {
-        let mut sql = render_constraint("PRIMARY KEY", primary_key);
-        if let Some(tablespace) = &table.index_tablespace {
-            sql.push_str(&format!(" USING INDEX TABLESPACE {tablespace}"));
-        }
-        inner.push(sql);
+        inner.push(render_constraint(
+            "PRIMARY KEY",
+            primary_key,
+            key_tablespace(table, "PRIMARY KEY"),
+        ));
     }
     // PostgreSQL 18+ table-level NOT NULL, which pg_dump writes ahead
     // of the CHECK constraints. A NOT VALID one is left out here and
@@ -7007,6 +7054,36 @@ mod tests {
             "CREATE TABLE test.widgets ( id bigint NOT NULL, PRIMARY KEY \
              (id) USING INDEX TABLESPACE fastdisk );\n"
         );
+    }
+
+    /// Deviation 147: a tablespace name that needs quotes renders
+    /// quoted; a plain name renders unchanged (the tests above)
+    #[test]
+    fn renders_tablespace_names_that_need_quotes() {
+        let mut table = base_table("widgets");
+        table.columns = Some(vec![column("id", "bigint", true)]);
+        table.primary_key =
+            Some(ConstraintColumns::Columns(vec!["id".into()]));
+        table.tablespace = Some("fast disk".into());
+        table.index_tablespace = Some("FastDisk".into());
+        table.indexes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "widgets_id",
+                "columns": [{"name": "id"}],
+                "tablespace": "fast disk",
+            }))
+            .unwrap(),
+        ]);
+        let item = table_item(1, table);
+        let defn = table_defn(&item, libpgdump::ObjectType::Table, "widgets");
+        assert!(defn.contains("TABLESPACE \"fast disk\""), "{defn}");
+        assert!(
+            defn.contains("USING INDEX TABLESPACE \"FastDisk\""),
+            "{defn}"
+        );
+        let defn =
+            table_defn(&item, libpgdump::ObjectType::Index, "widgets_id");
+        assert!(defn.contains("TABLESPACE \"fast disk\""), "{defn}");
     }
 
     #[test]

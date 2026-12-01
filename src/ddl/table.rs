@@ -272,10 +272,12 @@ fn column_with_named_check(
     // the column keeps the last CHECK that has no name, as column()
     // does; a CHECK with a name goes to the table
     column.check_constraint = None;
-    // DEFERRABLE, INITIALLY and ENFORCED follow a column REFERENCES as
-    // separate qualifiers; they change the foreign key just before them
+    // DEFERRABLE, INITIALLY and ENFORCED follow a column REFERENCES,
+    // PRIMARY KEY or UNIQUE as separate qualifiers; they change the
+    // constraint just before them
     let mut after_fk = false;
-    for qual in node.find_all("ColConstraint") {
+    let quals = node.find_all("ColConstraint");
+    for (i, qual) in quals.iter().enumerate() {
         if let Some(attr) = qual.child_of_kind("ConstraintAttr") {
             if after_fk
                 && let Some(fk) =
@@ -298,7 +300,13 @@ fn column_with_named_check(
         // a column PRIMARY KEY or UNIQUE is the table constraint on
         // that one column, as PostgreSQL keeps it
         let key = |name| {
-            let mut key = constraint_columns(&elem, src, &name);
+            let qualifiers: Vec<Node> = quals[i + 1..]
+                .iter()
+                // a COLLATE can come between the key and its deferral
+                .filter(|q| q.child_of_kind("kw_collate").is_none())
+                .map_while(|q| q.child_of_kind("ConstraintAttr"))
+                .collect();
+            let mut key = constraint_columns(&elem, src, &name, &qualifiers);
             if let ConstraintColumns::Columns(columns)
             | ConstraintColumns::Detailed { columns, .. } = &mut key
             {
@@ -928,11 +936,14 @@ pub(crate) fn table_constraint(
             src,
             name.clone().unwrap_or_default(),
         )?),
-        Some("kw_primary") => {
-            TableConstraint::PrimaryKey(constraint_columns(&elem, src, &name))
-        }
+        Some("kw_primary") => TableConstraint::PrimaryKey(constraint_columns(
+            &elem,
+            src,
+            &name,
+            &[],
+        )),
         Some("kw_unique") => {
-            TableConstraint::Unique(constraint_columns(&elem, src, &name))
+            TableConstraint::Unique(constraint_columns(&elem, src, &name, &[]))
         }
         Some("kw_check") => {
             let expression = elem
@@ -1065,10 +1076,14 @@ fn not_valid(elem: &Node) -> Option<bool> {
         .then_some(true)
 }
 
+/// A primary key or unique constraint. `qualifiers` are the
+/// `ConstraintAttr` nodes that follow a column PRIMARY KEY or UNIQUE;
+/// the table-level form has its own `ConstraintAttributeSpec`.
 fn constraint_columns(
     elem: &Node,
     src: &str,
     name: &Option<String>,
+    qualifiers: &[Node],
 ) -> ConstraintColumns {
     let columns = column_list(elem, src);
     let include: Vec<String> = elem
@@ -1085,21 +1100,29 @@ fn constraint_columns(
     // WITHOUT OVERLAPS carries no column of its own: it always applies
     // to the last column of the list
     let without_overlaps = elem.has("opt_without_overlaps").then_some(true);
-    if name.is_none()
-        && include.is_empty()
-        && nulls_not_distinct.is_none()
-        && without_overlaps.is_none()
-    {
-        ConstraintColumns::Columns(columns)
-    } else {
-        ConstraintColumns::Detailed {
-            name: name.clone(),
-            columns,
-            include: (!include.is_empty()).then_some(include),
-            nulls_not_distinct,
-            without_overlaps,
-        }
+    let mut attributes = elem
+        .child_of_kind("ConstraintAttributeSpec")
+        .map(|s| s.find_all("ConstraintAttributeElem"))
+        .unwrap_or_default();
+    attributes.extend_from_slice(qualifiers);
+    let initially_deferred = attributes
+        .iter()
+        .any(|e| e.has("kw_initially") && e.has("kw_deferred"));
+    // PostgreSQL makes an INITIALLY DEFERRED constraint deferrable
+    let deferrable = initially_deferred
+        || attributes
+            .iter()
+            .any(|e| e.has("kw_deferrable") && !e.has("kw_not"));
+    ConstraintColumns::Detailed {
+        name: name.clone(),
+        columns,
+        include: (!include.is_empty()).then_some(include),
+        nulls_not_distinct,
+        without_overlaps,
+        deferrable: deferrable.then_some(true),
+        initially_deferred: initially_deferred.then_some(true),
     }
+    .canonical()
 }
 
 fn column_list(node: &Node, src: &str) -> Vec<String> {
@@ -1238,6 +1261,8 @@ fn drop_generated_name(
         include,
         nulls_not_distinct,
         without_overlaps,
+        deferrable,
+        initially_deferred,
     } = columns
     else {
         return;
@@ -1262,6 +1287,8 @@ fn drop_generated_name(
         && include.is_none()
         && nulls_not_distinct.is_none()
         && without_overlaps.is_none()
+        && deferrable.is_none()
+        && initially_deferred.is_none()
     {
         *columns = ConstraintColumns::Columns(std::mem::take(cols));
     }
@@ -1727,10 +1754,81 @@ mod tests {
                     include: None,
                     nulls_not_distinct: Some(true),
                     without_overlaps: None,
+                    deferrable: None,
+                    initially_deferred: None,
                 },
                 ConstraintColumns::Columns(vec!["c".into()]),
             ])
         );
+    }
+
+    /// DEFERRABLE and INITIALLY DEFERRED of a primary key or unique
+    /// constraint, in the column form and the table-level form (#278)
+    #[test]
+    fn parses_key_deferral() {
+        let deferred =
+            |columns: &[&str], initially| ConstraintColumns::Detailed {
+                name: None,
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                include: None,
+                nulls_not_distinct: None,
+                without_overlaps: None,
+                deferrable: Some(true),
+                initially_deferred: initially,
+            };
+        let Statement::CreateTable(table) = parse_one(
+            "CREATE TABLE s.t (\n\
+             id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED,\n\
+             a text UNIQUE DEFERRABLE,\n\
+             b text UNIQUE NOT DEFERRABLE,\n\
+             c text REFERENCES s.u DEFERRABLE,\n\
+             d text UNIQUE COLLATE \"C\" DEFERRABLE INITIALLY DEFERRED\n\
+             );",
+        ) else {
+            panic!("expected CreateTable")
+        };
+        assert_eq!(table.primary_key, Some(deferred(&["id"], Some(true))));
+        assert_eq!(
+            table.unique_constraints,
+            Some(vec![
+                deferred(&["a"], None),
+                ConstraintColumns::Columns(vec!["b".into()]),
+                deferred(&["d"], Some(true)),
+            ])
+        );
+        assert_eq!(table.foreign_keys.unwrap()[0].deferrable, Some(true));
+        for (sql, expected) in [
+            (
+                "ALTER TABLE ONLY s.t ADD CONSTRAINT t_pkey PRIMARY KEY \
+                 (id) DEFERRABLE INITIALLY DEFERRED;",
+                TableConstraint::PrimaryKey(deferred(&["id"], Some(true))),
+            ),
+            (
+                "ALTER TABLE ONLY s.t ADD CONSTRAINT t_a_key UNIQUE (a) \
+                 DEFERRABLE;",
+                TableConstraint::Unique(deferred(&["a"], None)),
+            ),
+        ] {
+            let Statement::AddConstraint { constraint, .. } = parse_one(sql)
+            else {
+                panic!("expected AddConstraint")
+            };
+            let Statement::CreateTable(mut table) =
+                parse_one("CREATE TABLE s.t (id int, a text);")
+            else {
+                panic!("expected CreateTable")
+            };
+            apply_constraint(&mut table, None, constraint);
+            let key = table.primary_key.or(table
+                .unique_constraints
+                .and_then(|u| u.into_iter().next()));
+            let (TableConstraint::PrimaryKey(want)
+            | TableConstraint::Unique(want)) = expected
+            else {
+                unreachable!()
+            };
+            assert_eq!(key, Some(want));
+        }
     }
 
     /// A column REFERENCES is the same foreign key as the table-level
@@ -1975,6 +2073,8 @@ mod tests {
                 include: None,
                 nulls_not_distinct: None,
                 without_overlaps: None,
+                deferrable: None,
+                initially_deferred: None,
             };
         // the parser's own product, so the shape stays in step with
         // the model rather than being spelled out again here
@@ -2052,6 +2152,8 @@ mod tests {
             include: Some(vec!["v".into()]),
             nulls_not_distinct: None,
             without_overlaps: None,
+            deferrable: None,
+            initially_deferred: None,
         };
         for name in ["t_w_v_key", "t_w_key"] {
             apply_constraint(
@@ -2069,6 +2171,8 @@ mod tests {
                     include: Some(vec!["v".into()]),
                     nulls_not_distinct: None,
                     without_overlaps: None,
+                    deferrable: None,
+                    initially_deferred: None,
                 },
                 unique("t_w_key"),
             ])
@@ -2116,6 +2220,8 @@ mod tests {
                 include: None,
                 nulls_not_distinct: None,
                 without_overlaps: None,
+                deferrable: None,
+                initially_deferred: None,
             }),
         );
         assert_eq!(
@@ -2204,6 +2310,8 @@ mod tests {
                 include: None,
                 nulls_not_distinct: None,
                 without_overlaps: None,
+                deferrable: None,
+                initially_deferred: None,
             }),
         );
         assert_eq!(
@@ -2238,6 +2346,8 @@ mod tests {
                 include: None,
                 nulls_not_distinct: None,
                 without_overlaps: None,
+                deferrable: None,
+                initially_deferred: None,
             })
         );
     }
