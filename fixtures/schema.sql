@@ -803,6 +803,16 @@ COMMENT ON CONSTRAINT invoices_document ON test.invoices IS 'Its source';
 COMMENT ON CONSTRAINT invoices_number_not_null ON test.invoices IS 'Required';
 COMMENT ON CONSTRAINT invoices_number_short ON test.invoices IS 'Legacy rows';
 
+-- Deferrable primary key and unique constraints, in the column form
+-- and the table-level form (#278)
+CREATE TABLE test.deferred_keys (
+    id    INTEGER PRIMARY KEY DEFERRABLE INITIALLY DEFERRED,
+    code  TEXT UNIQUE DEFERRABLE,
+    a     INTEGER,
+    b     INTEGER,
+    CONSTRAINT deferred_keys_ab UNIQUE (a, b) DEFERRABLE INITIALLY DEFERRED
+);
+
 -- Extended statistics: chosen kinds, every kind with a target and a
 -- comment, expressions, and one on a materialized view
 CREATE TABLE test.measurements (a INTEGER, b INTEGER, label TEXT);

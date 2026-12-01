@@ -719,6 +719,13 @@ pub enum ConstraintColumns {
         /// unique constraint.
         #[serde(skip_serializing_if = "Option::is_none")]
         without_overlaps: Option<bool>,
+        /// `DEFERRABLE`: the uniqueness check can wait until the end
+        /// of the transaction. Absent is `NOT DEFERRABLE`, the default.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        deferrable: Option<bool>,
+        /// `INITIALLY DEFERRED`; legal only on a deferrable constraint
+        #[serde(skip_serializing_if = "Option::is_none")]
+        initially_deferred: Option<bool>,
     },
 }
 
@@ -744,14 +751,20 @@ impl ConstraintColumns {
                 include,
                 nulls_not_distinct,
                 without_overlaps,
+                deferrable,
+                initially_deferred,
             } => {
                 let include = include.clone().filter(|i| !i.is_empty());
                 let nulls_not_distinct = true_only(*nulls_not_distinct);
                 let without_overlaps = true_only(*without_overlaps);
+                let deferrable = true_only(*deferrable);
+                let initially_deferred = true_only(*initially_deferred);
                 if name.is_none()
                     && include.is_none()
                     && nulls_not_distinct.is_none()
                     && without_overlaps.is_none()
+                    && deferrable.is_none()
+                    && initially_deferred.is_none()
                 {
                     return Self::Columns(columns.clone());
                 }
@@ -761,6 +774,8 @@ impl ConstraintColumns {
                     include,
                     nulls_not_distinct,
                     without_overlaps,
+                    deferrable,
+                    initially_deferred,
                 }
             }
         }
@@ -1075,6 +1090,8 @@ impl Table {
                     include,
                     nulls_not_distinct,
                     without_overlaps,
+                    deferrable,
+                    initially_deferred,
                     ..
                 } => ConstraintColumns::Detailed {
                     name: None,
@@ -1082,6 +1099,8 @@ impl Table {
                     include,
                     nulls_not_distinct,
                     without_overlaps,
+                    deferrable,
+                    initially_deferred,
                 },
                 other => ConstraintColumns::Detailed {
                     name: None,
@@ -1089,6 +1108,8 @@ impl Table {
                     include: None,
                     nulls_not_distinct: None,
                     without_overlaps: None,
+                    deferrable: None,
+                    initially_deferred: None,
                 },
             }
         }

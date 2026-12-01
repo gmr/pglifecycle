@@ -116,7 +116,46 @@ if [ "$(psql -d "${TARGET_DB}" -tAc \
 fi
 expect_empty_plan "a key change converges in place"
 
-rm "${tables}/gate_key.yaml" "${tables}/gate_key_ref.yaml"
+# a change in deferral: PostgreSQL alters it in place only on a
+# foreign key, so the key is dropped and added again (#278)
+defer_table() {
+    cat > "${tables}/gate_defer.yaml" <<YAML
+---
+name: gate_defer
+schema: test
+owner: postgres
+columns:
+- name: a
+  data_type: integer
+  nullable: false
+primary_key:
+$1
+YAML
+}
+defer_table "- a"
+./target/debug/pglifecycle deploy --apply -d "${TARGET_DB}" \
+    "${WORKDIR}/project"
+defer_table "  columns:
+  - a
+  deferrable: true
+  initially_deferred: true"
+./target/debug/pglifecycle deploy --allow-drop \
+    -o "${WORKDIR}/defer-change.sql" -d "${TARGET_DB}" "${WORKDIR}/project"
+for pattern in \
+    '^ALTER TABLE test\.gate_defer DROP CONSTRAINT gate_defer_pkey;' \
+    '^ALTER TABLE test\.gate_defer ADD PRIMARY KEY \(a\) DEFERRABLE INITIALLY DEFERRED;'; do
+    if ! grep -Eq "${pattern}" "${WORKDIR}/defer-change.sql"; then
+        echo "Convergence gate FAILED: no ${pattern}" >&2
+        cat "${WORKDIR}/defer-change.sql" >&2
+        exit 1
+    fi
+done
+./target/debug/pglifecycle deploy --apply --allow-drop \
+    -d "${TARGET_DB}" "${WORKDIR}/project"
+expect_empty_plan "a change in key deferral converges"
+
+rm "${tables}/gate_key.yaml" "${tables}/gate_key_ref.yaml" \
+    "${tables}/gate_defer.yaml"
 psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \
-    -c "DROP TABLE test.gate_key_ref, test.gate_key;"
+    -c "DROP TABLE test.gate_key_ref, test.gate_key, test.gate_defer;"
 expect_empty_plan "the key-change step leaves the database unchanged"

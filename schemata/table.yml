@@ -226,6 +226,16 @@ properties:
               rows may share the other column values as long as their ranges do
               not overlap.
             type: boolean
+          deferrable:
+            title: Deferrable
+            description: >
+              Renders DEFERRABLE: the check can wait until the end of the
+              transaction. Absent means NOT DEFERRABLE, the default.
+            type: boolean
+          initially_deferred:
+            title: Initially Deferred
+            description: Renders INITIALLY DEFERRED on a deferrable constraint.
+            type: boolean
         required:
           - columns
         additionalProperties: false
@@ -382,6 +392,16 @@ properties:
               description: >
                 Makes the constraint temporal (PostgreSQL 18+). WITHOUT OVERLAPS
                 applies to the last column, which must be a range or multirange.
+              type: boolean
+            deferrable:
+              title: Deferrable
+              description: >
+                Renders DEFERRABLE: the check can wait until the end of the
+                transaction. Absent means NOT DEFERRABLE, the default.
+              type: boolean
+            initially_deferred:
+              title: Initially Deferred
+              description: Renders INITIALLY DEFERRED on a deferrable constraint.
               type: boolean
           required:
             - columns

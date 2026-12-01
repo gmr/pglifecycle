@@ -654,6 +654,21 @@ security_labels:
   For a NULL default, write `default: 'NULL'` with quotes: YAML reads
   an unquoted `NULL` as no value, and the load fails.
 
+- A deferrable primary key or unique constraint uses the detailed
+  form with `deferrable: true`, and `initially_deferred: true` when
+  the check waits until the end of the transaction by default:
+
+```yaml
+primary_key:
+  columns: [id]
+  deferrable: true
+  initially_deferred: true
+```
+
+  PostgreSQL cannot change the deferral of these keys in place, so
+  `deploy` drops and adds the constraint again, which needs
+  `--allow-drop`.
+
 - An index of a partitioned table has `recurse: false` when it is made
   `ON ONLY` the partitioned table, as `pg_dump` writes it. Each
   partition's index is then in the partition's table file, with the

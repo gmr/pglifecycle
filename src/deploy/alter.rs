@@ -1957,7 +1957,7 @@ fn constraints(
         destructive: replaced.contains(&key_name(&repo.name, key, suffix)),
         ..Alter::new(format!(
             "ALTER TABLE {table} ADD {};\n",
-            build::render_constraint(kind, key)
+            build::render_constraint(kind, key, None)
         ))
     };
     if repo.primary_key != db.primary_key

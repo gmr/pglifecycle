@@ -2811,3 +2811,54 @@ fn quotes_a_routine_body_that_holds_dollar_quotes() {
         "unexpected CREATE: {defn}"
     );
 }
+
+/// Deviation 146: a primary key or unique constraint renders
+/// `DEFERRABLE` and `INITIALLY DEFERRED`, after its USING INDEX
+/// TABLESPACE. The Python model had no deferral for these keys, so a
+/// deferrable key was built as not deferrable.
+#[test]
+fn renders_key_deferral() {
+    let inventory = vec![Item {
+        id: 0,
+        desc: ObjectType::Table,
+        definition: Definition::Table(
+            serde_json::from_value(serde_json::json!({
+                "name": "deferred", "schema": "test", "owner": "postgres",
+                "columns": [
+                    {"name": "id", "data_type": "integer"},
+                    {"name": "code", "data_type": "text"},
+                ],
+                "primary_key": {"columns": ["id"], "deferrable": true,
+                                "initially_deferred": true},
+                "unique_constraints": [
+                    {"columns": ["code"], "deferrable": true},
+                ],
+                "index_tablespace": "pg_default",
+            }))
+            .unwrap(),
+        ),
+        dependencies: BTreeSet::new(),
+    }];
+    let project = project::Project {
+        name: "key_deferral".into(),
+        superuser: "postgres".into(),
+        default_schema: "public".into(),
+        path: std::path::PathBuf::new(),
+        settings: Default::default(),
+        inventory,
+    };
+    let dump = build::assemble(&project).unwrap().dump;
+    let defn = dump
+        .entries()
+        .iter()
+        .find(|e| e.desc.as_str() == "TABLE")
+        .and_then(|e| e.defn.as_deref())
+        .unwrap();
+    for expected in [
+        "UNIQUE (code) DEFERRABLE",
+        "PRIMARY KEY (id) USING INDEX TABLESPACE pg_default DEFERRABLE \
+         INITIALLY DEFERRED",
+    ] {
+        assert!(defn.contains(expected), "{expected:?} in {defn}");
+    }
+}

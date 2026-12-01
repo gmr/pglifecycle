@@ -462,6 +462,11 @@
 //!      schema has more than one function with it. The test-project
 //!      `utf8_to_latin1` comment now names its parameters and their
 //!      modes.
+//! 146. A primary key or unique constraint renders `DEFERRABLE` and
+//!      `INITIALLY DEFERRED` after its `USING INDEX TABLESPACE`. The
+//!      Python model had no deferral for these keys, so a deferrable
+//!      key was built as not deferrable. No test-project key is
+//!      deferrable.
 
 pub(crate) mod acls;
 mod calls;
@@ -4893,10 +4898,13 @@ pub(crate) fn render_foreign_key(fk: &crate::models::ForeignKey) -> String {
 }
 
 /// UNIQUE / PRIMARY KEY constraint rendering
-/// (ports _format_sql_constraint; INCLUDE columns get a proper clause)
+/// (ports _format_sql_constraint; INCLUDE columns get a proper clause).
+/// `tablespace` is the USING INDEX TABLESPACE of the backing index,
+/// which the grammar puts before DEFERRABLE (deviation 146).
 pub(crate) fn render_constraint(
     constraint_type: &str,
     constraint: &ConstraintColumns,
+    tablespace: Option<&str>,
 ) -> String {
     type Parts<'a> = (
         Option<&'a String>,
@@ -4920,6 +4928,7 @@ pub(crate) fn render_constraint(
                 include,
                 nulls_not_distinct,
                 without_overlaps,
+                ..
             } => (
                 name.as_ref(),
                 columns.clone(),
@@ -4955,6 +4964,22 @@ pub(crate) fn render_constraint(
                 .join(", ")
         ));
     }
+    if let Some(tablespace) = tablespace {
+        sql.push(format!("USING INDEX TABLESPACE {tablespace}"));
+    }
+    if let ConstraintColumns::Detailed {
+        deferrable,
+        initially_deferred,
+        ..
+    } = constraint
+    {
+        if *deferrable == Some(true) {
+            sql.push("DEFERRABLE".into());
+        }
+        if *initially_deferred == Some(true) {
+            sql.push("INITIALLY DEFERRED".into());
+        }
+    }
     sql.join(" ")
 }
 
@@ -4971,20 +4996,18 @@ fn push_table_constraints(
     inner: &mut Vec<String>,
 ) {
     for constraint in table.unique_constraints.as_deref().unwrap_or_default() {
-        let mut sql = render_constraint("UNIQUE", constraint);
-        if table.primary_key.is_none()
-            && let Some(tablespace) = &table.index_tablespace
-        {
-            sql.push_str(&format!(" USING INDEX TABLESPACE {tablespace}"));
-        }
-        inner.push(sql);
+        let tablespace = table
+            .index_tablespace
+            .as_deref()
+            .filter(|_| table.primary_key.is_none());
+        inner.push(render_constraint("UNIQUE", constraint, tablespace));
     }
     if let Some(primary_key) = &table.primary_key {
-        let mut sql = render_constraint("PRIMARY KEY", primary_key);
-        if let Some(tablespace) = &table.index_tablespace {
-            sql.push_str(&format!(" USING INDEX TABLESPACE {tablespace}"));
-        }
-        inner.push(sql);
+        inner.push(render_constraint(
+            "PRIMARY KEY",
+            primary_key,
+            table.index_tablespace.as_deref(),
+        ));
     }
     // PostgreSQL 18+ table-level NOT NULL, which pg_dump writes ahead
     // of the CHECK constraints. A NOT VALID one is left out here and
