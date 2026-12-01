@@ -462,6 +462,13 @@
 //!      schema has more than one function with it. The test-project
 //!      `utf8_to_latin1` comment now names its parameters and their
 //!      modes.
+//! 145. A RANGE partition bound of a multi-column key renders as its
+//!      values, `FROM (2020, 1)`, and a NULL value of a LIST bound
+//!      renders as NULL. The project schema did not permit a list
+//!      bound in the Python, and a list rendered as `ARRAY[2020, 1]`,
+//!      which PostgreSQL refuses for a key of two columns. Pull kept a
+//!      NULL value as the string `'NULL'`. No test-project table has
+//!      such a partition.
 
 pub(crate) mod acls;
 mod calls;
@@ -5145,11 +5152,21 @@ pub(crate) fn render_partition_for_values(
 }
 
 /// A single RANGE partition bound: `MINVALUE`/`MAXVALUE` render as
-/// bare keywords, everything else through the normal value quoting
+/// bare keywords, a list as the values of a multi-column key (`2020,
+/// 1`), everything else through the normal value quoting
 fn render_partition_bound(value: &Value) -> String {
-    match value.as_str() {
-        Some(s) if s.eq_ignore_ascii_case("MINVALUE") => "MINVALUE".into(),
-        Some(s) if s.eq_ignore_ascii_case("MAXVALUE") => "MAXVALUE".into(),
+    match value {
+        Value::Array(values) => values
+            .iter()
+            .map(render_partition_bound)
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::String(s) if s.eq_ignore_ascii_case("MINVALUE") => {
+            "MINVALUE".into()
+        }
+        Value::String(s) if s.eq_ignore_ascii_case("MAXVALUE") => {
+            "MAXVALUE".into()
+        }
         _ => postgres_value(value),
     }
 }

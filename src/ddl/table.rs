@@ -1444,6 +1444,8 @@ fn partition_values(list: &Node, src: &str) -> Vec<Value> {
 fn single_expr_value(node: &Node, src: &str) -> Value {
     if let Some(s) = node.find("Sconst") {
         Value::String(string_value(&s, src))
+    } else if node.text(src).eq_ignore_ascii_case("NULL") {
+        Value::Null
     } else if let Ok(n) = node.text(src).parse::<i64>() {
         Value::Number(n.into())
     } else {
@@ -2532,6 +2534,18 @@ mod tests {
         assert_eq!(
             partition.for_values_in,
             Some(vec![json!("a"), json!("b")])
+        );
+
+        // a bare NULL is no value, and `'NULL'` is a string
+        let Statement::AttachPartition { partition, .. } = parse_one(
+            "ALTER TABLE ONLY test.t ATTACH PARTITION test.pn \
+             FOR VALUES IN ('NULL', NULL);",
+        ) else {
+            panic!("expected AttachPartition")
+        };
+        assert_eq!(
+            partition.for_values_in,
+            Some(vec![json!("NULL"), json!(null)])
         );
 
         let Statement::AttachPartition { partition, .. } = parse_one(

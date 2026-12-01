@@ -1118,6 +1118,24 @@ CREATE TABLE test.granted_parts_1 PARTITION OF test.granted_parts
     FOR VALUES FROM (0) TO (10);
 GRANT INSERT ON test.granted_parts_1 TO PUBLIC;
 
+-- Partition bounds of a multi-column RANGE key, and LIST bounds with a
+-- boolean, a NULL, a 'NULL' string and a decimal
+CREATE TABLE test.bound_periods (y INTEGER, m INTEGER)
+    PARTITION BY RANGE (y, m);
+CREATE TABLE test.bound_periods_2020 PARTITION OF test.bound_periods
+    FOR VALUES FROM (2020, MINVALUE) TO (2021, 1);
+CREATE TABLE test.bound_flags (f BOOLEAN) PARTITION BY LIST (f);
+CREATE TABLE test.bound_flags_set PARTITION OF test.bound_flags
+    FOR VALUES IN (true);
+CREATE TABLE test.bound_flags_unset PARTITION OF test.bound_flags
+    FOR VALUES IN (NULL, false);
+CREATE TABLE test.bound_labels (l TEXT) PARTITION BY LIST (l);
+CREATE TABLE test.bound_labels_null PARTITION OF test.bound_labels
+    FOR VALUES IN ('NULL', NULL);
+CREATE TABLE test.bound_rates (r NUMERIC) PARTITION BY LIST (r);
+CREATE TABLE test.bound_rates_1 PARTITION OF test.bound_rates
+    FOR VALUES IN (1.50, 2);
+
 -- Grants on a schema and on objects whose names need quoting: the ACL
 -- keys hold each name as it is, and build quotes it
 CREATE SCHEMA "Quoted Schema";
