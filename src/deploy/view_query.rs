@@ -192,7 +192,8 @@ fn one_statement(create: &str) -> bool {
 /// The psql script that deparses each pending query. All statements
 /// are in one transaction that the script rolls back. Each query has
 /// its savepoint, thus an error stops only that query. The session
-/// settings are those of the deploy script (see `render_script`)
+/// settings are those of the deploy script (see `render_script`), and
+/// the output settings of pg_dump, thus a value deparses as in the dump
 fn script(items: &[(String, String)], role: Option<&str>) -> String {
     let mut script = String::from("SET client_encoding = 'UTF8';\nBEGIN;\n");
     if let Some(role) = role {
@@ -200,7 +201,9 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
     }
     script.push_str(
         "SET LOCAL search_path = '';\n\
-         SET LOCAL standard_conforming_strings = on;\n",
+         SET LOCAL standard_conforming_strings = on;\n\
+         SET LOCAL DateStyle = ISO;\n\
+         SET LOCAL extra_float_digits = 3;\n",
     );
     for (n, (statement, result)) in items.iter().enumerate() {
         script.push_str(&format!(

@@ -10,7 +10,8 @@
 # 2. A real change to a default or a bound is still a change.
 # 3. The server refuses a probe with a smuggled second statement
 #    before any statement runs, and makes the temporary parent with
-#    the key types of the project. The test is in
+#    the key types of the project, with the output settings of
+#    pg_dump. The test is in
 #    src/deploy/stored_values.rs; cargo test ignores it because it
 #    needs a server.
 
@@ -78,6 +79,9 @@ psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \
     -c "DROP TABLE test.stored_values;"
 expect_empty_plan "the stored-values step leaves the database unchanged"
 
-cargo test --quiet --lib -- --ignored \
+# Other output settings of the session must not change the probe
+PGDATABASE="${TARGET_DB}" \
+    PGOPTIONS="-c extra_float_digits=0 -c DateStyle=SQL,DMY" \
+    cargo test --quiet --lib -- --ignored \
     deploy::stored_values::tests::the_server_
 echo "Convergence gate passed: the server checks each stored-value probe"

@@ -23,7 +23,10 @@
 //! The server evaluates a partition bound when it makes the partition,
 //! thus deploy sends only a bound of literals. It sends a default with
 //! a function call, because the server does not evaluate a default when
-//! it makes a table.
+//! it makes a table. It does not send a value with the literal `'now'`,
+//! `'today'`, `'tomorrow'` or `'yesterday'`: the server stores the time
+//! when it makes the table, and that time is not the time of the
+//! database value.
 //!
 //! New in the Rust implementation: the Python implementation had no
 //! `deploy` command, so no Python file ports to this module.
@@ -63,13 +66,17 @@ fn probe(statements: &[&str]) -> String {
 
 /// The probe for default `default` of a column of type `data_type`, as
 /// build writes the default, and the SQL expression that gives the
-/// stored form. None when the statement does not have its shape
+/// stored form. None when the default has a time literal (see
+/// [`time_literal`]) or the statement does not have its shape
 fn default_probe(
     n: usize,
     data_type: &str,
     default: &Value,
 ) -> Option<(String, String)> {
     let default = render_default(default);
+    if time_literal(&default) {
+        return None;
+    }
     let create = format!(
         "CREATE TEMP TABLE pglifecycle_stored_{n} (c {data_type} DEFAULT \
          {default})"
@@ -90,14 +97,15 @@ fn default_probe(
 /// by `by`, and the SQL expression that gives the stored form. The
 /// temporary parent has the project types of the key columns, or of
 /// all columns when the key has an expression. None when the bound is
-/// not literals or a statement does not have its shape
+/// not literals, has a time literal or a statement does not have its
+/// shape
 fn bound_probe(
     n: usize,
     table: &Table,
     by: &TablePartitionBehavior,
     p: &TablePartition,
 ) -> Option<(String, String)> {
-    if !literal_bound(p) {
+    if !literal_bound(p) || time_literal(&render_partition_for_values(p)) {
         return None;
     }
     let names: Option<Vec<&str>> = by
@@ -431,6 +439,16 @@ fn child_shape(create: &str, n: usize, p: &TablePartition) -> bool {
         && kind(partition) == kind(p)
 }
 
+/// Whether `sql` has a string literal that the server reads as a time
+/// at the time it reads it, such as `'now'` or `' Today '`
+fn time_literal(sql: &str) -> bool {
+    sql.split('\'').skip(1).step_by(2).any(|text| {
+        ["now", "today", "tomorrow", "yesterday"]
+            .iter()
+            .any(|word| text.trim().eq_ignore_ascii_case(word))
+    })
+}
+
 /// Whether each value of the bound of `p` is a literal. Build writes a
 /// string as a quoted literal (or MINVALUE or MAXVALUE in a range), and
 /// a number, a boolean or null as it is. A list or an object is not a
@@ -563,6 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn does_not_send_a_time_literal() {
+        for default in ["'now'::text", "' Today '::date", "('NOW'::text)"] {
+            assert!(default_probe(0, "date", &json!(default)).is_none());
+        }
+        assert!(default_probe(0, "text", &json!("'nowhere'")).is_some());
+        assert!(default_probe(0, "text", &json!("now()")).is_some());
+        let mut p = range_partition();
+        p.for_values_to = Some(json!("tomorrow"));
+        let table = range_table("date");
+        let by = table.partition.as_ref().unwrap();
+        assert!(bound_probe(0, &table, by, &p).is_none());
+        assert!(bound_probe(0, &table, by, &range_partition()).is_some());
+    }
+
+    #[test]
     fn refuses_a_child_out_of_its_shape() {
         let p = partition(json!(1));
         for create in [
@@ -668,8 +701,11 @@ mod tests {
     /// second statement, before any statement runs, and the bound of
     /// the project key type and the default as build writes it are
     /// stored in their own form. The COPY writes a file on the server,
-    /// which a rollback does not remove. Needs PostgreSQL in PGHOST,
-    /// PGPORT and PGUSER as a superuser; bin/deploy-gates runs it
+    /// which a rollback does not remove. The values deparse as in a
+    /// dump when the session has other output settings. Needs
+    /// PostgreSQL in PGHOST, PGPORT and PGUSER as a superuser;
+    /// bin/deploy-gates runs it with `extra_float_digits = 0` and
+    /// `DateStyle = 'SQL, DMY'` in PGOPTIONS
     #[test]
     #[ignore = "needs a PostgreSQL server; bin/deploy-gates runs it"]
     fn the_server_refuses_a_smuggled_statement() {
@@ -700,6 +736,7 @@ mod tests {
             (probe(&[&copy]), String::from("'made'")),
             default_probe(3, "text", &json!("TRUE")).unwrap(),
             bound_probe(4, &table, by, &range_partition()).unwrap(),
+            default_probe(5, "real", &json!("'1.0000001'::real")).unwrap(),
         ];
         let conn = cli::Connection {
             dbname: None,
@@ -731,6 +768,7 @@ mod tests {
              ('2021-01-01 00:00:00')"
         );
         assert!(bound.starts_with("FOR VALUES FROM ('2020-01-01 00:00:00"));
+        assert_eq!(results[5], Ok(String::from("'1.0000001'::real")));
         let check = std::process::Command::new("psql")
             .args(["-X", "-A", "-t", "-c"])
             .arg(format!(
