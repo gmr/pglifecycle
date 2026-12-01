@@ -1,7 +1,6 @@
 # Known Limitations
 
-pglifecycle 2.0 is in beta. This page lists the limits that we know
-of in this release.
+This page lists the limits that we know of in pglifecycle 2.0.
 
 The main workflow is solid: `pull` a database, `build` the project,
 and `deploy` the project to a database. A project that `pull` writes
