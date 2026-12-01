@@ -628,18 +628,31 @@ properties:
               - type: integer
               - type: number
               - type: string
+              - type: "null"
         for_values_from:
           title: Partition Values From
           description: Used in RANGE partitioning
           oneOf:
             - type: number
             - type: string
+            - type: array
+              description: The values of a multi-column partition key
+              items:
+                anyOf:
+                  - type: number
+                  - type: string
         for_values_to:
           title: Partition Values To
           description: Used in RANGE partitioning
           oneOf:
             - type: number
             - type: string
+            - type: array
+              description: The values of a multi-column partition key
+              items:
+                anyOf:
+                  - type: number
+                  - type: string
         for_values_with:
           title: Partition Values With Expression
           description: Used in HASH partitioning

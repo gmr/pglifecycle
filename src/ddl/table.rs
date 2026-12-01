@@ -17,7 +17,7 @@ use crate::models::{
     NotNullConstraint, ReplicaIdentity, Sequence, SequenceOptions, Table,
     TablePartition, TablePartitionBehavior, TablePartitionColumn,
 };
-use crate::utils::{is_generated_name, quote_ident};
+use crate::utils::{is_generated_name, is_range_keyword, quote_ident};
 
 /// CREATE TABLE → Table (columns + inline constraints). A `PARTITION
 /// OF` child is the same table plus an [`Statement::AttachPartition`],
@@ -302,6 +302,8 @@ fn column_with_named_check(
         let key = |name| {
             let qualifiers: Vec<Node> = quals[i + 1..]
                 .iter()
+                // a COLLATE can come between the key and its deferral
+                .filter(|q| q.child_of_kind("kw_collate").is_none())
                 .map_while(|q| q.child_of_kind("ConstraintAttr"))
                 .collect();
             let mut key = constraint_columns(&elem, src, &name, &qualifiers);
@@ -1452,10 +1454,22 @@ fn partition_bound(spec: &Node, src: &str) -> PartitionBound {
 fn partition_value(list: &Node, src: &str) -> Value {
     let exprs = list.find_all("a_expr");
     match exprs.as_slice() {
-        [one] => single_expr_value(one, src),
-        _ => Value::Array(
-            exprs.iter().map(|e| single_expr_value(e, src)).collect(),
-        ),
+        [one] => range_value(one, src),
+        _ => Value::Array(exprs.iter().map(|e| range_value(e, src)).collect()),
+    }
+}
+
+/// One value of a RANGE bound. Build reads the string `MINVALUE` or
+/// `MAXVALUE` as the keyword, thus a quoted literal with that text
+/// keeps its SQL quotes (`'MAXVALUE'`)
+fn range_value(node: &Node, src: &str) -> Value {
+    match single_expr_value(node, src) {
+        Value::String(s)
+            if node.find("Sconst").is_some() && is_range_keyword(&s) =>
+        {
+            Value::String(format!("'{s}'"))
+        }
+        value => value,
     }
 }
 
@@ -1469,6 +1483,8 @@ fn partition_values(list: &Node, src: &str) -> Vec<Value> {
 fn single_expr_value(node: &Node, src: &str) -> Value {
     if let Some(s) = node.find("Sconst") {
         Value::String(string_value(&s, src))
+    } else if node.text(src).eq_ignore_ascii_case("NULL") {
+        Value::Null
     } else if let Ok(n) = node.text(src).parse::<i64>() {
         Value::Number(n.into())
     } else {
@@ -1765,7 +1781,8 @@ mod tests {
              id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED,\n\
              a text UNIQUE DEFERRABLE,\n\
              b text UNIQUE NOT DEFERRABLE,\n\
-             c text REFERENCES s.u DEFERRABLE\n\
+             c text REFERENCES s.u DEFERRABLE,\n\
+             d text UNIQUE COLLATE \"C\" DEFERRABLE INITIALLY DEFERRED\n\
              );",
         ) else {
             panic!("expected CreateTable")
@@ -1776,6 +1793,7 @@ mod tests {
             Some(vec![
                 deferred(&["a"], None),
                 ConstraintColumns::Columns(vec!["b".into()]),
+                deferred(&["d"], Some(true)),
             ])
         );
         assert_eq!(table.foreign_keys.unwrap()[0].deferrable, Some(true));
@@ -2638,6 +2656,44 @@ mod tests {
         assert_eq!(
             partition.for_values_in,
             Some(vec![json!("a"), json!("b")])
+        );
+
+        // a quoted 'MAXVALUE' keeps its quotes, apart from the keyword
+        let Statement::AttachPartition { partition, .. } = parse_one(
+            "ALTER TABLE ONLY test.t ATTACH PARTITION test.pk \
+             FOR VALUES FROM ('MINVALUE') TO (MAXVALUE);",
+        ) else {
+            panic!("expected AttachPartition")
+        };
+        assert_eq!(partition.for_values_from, Some(json!("'MINVALUE'")));
+        assert_eq!(partition.for_values_to, Some(json!("MAXVALUE")));
+        let Statement::AttachPartition { partition, .. } = parse_one(
+            "ALTER TABLE ONLY test.t ATTACH PARTITION test.pm \
+             FOR VALUES FROM ('a', MINVALUE) TO ('a', 'maxvalue');",
+        ) else {
+            panic!("expected AttachPartition")
+        };
+        assert_eq!(partition.for_values_from, Some(json!(["a", "MINVALUE"])));
+        assert_eq!(partition.for_values_to, Some(json!(["a", "'maxvalue'"])));
+        // a LIST value is not a range keyword
+        let Statement::AttachPartition { partition, .. } = parse_one(
+            "ALTER TABLE ONLY test.t ATTACH PARTITION test.pl \
+             FOR VALUES IN ('MAXVALUE');",
+        ) else {
+            panic!("expected AttachPartition")
+        };
+        assert_eq!(partition.for_values_in, Some(vec![json!("MAXVALUE")]));
+
+        // a bare NULL is no value, and `'NULL'` is a string
+        let Statement::AttachPartition { partition, .. } = parse_one(
+            "ALTER TABLE ONLY test.t ATTACH PARTITION test.pn \
+             FOR VALUES IN ('NULL', NULL);",
+        ) else {
+            panic!("expected AttachPartition")
+        };
+        assert_eq!(
+            partition.for_values_in,
+            Some(vec![json!("NULL"), json!(null)])
         );
 
         let Statement::AttachPartition { partition, .. } = parse_one(

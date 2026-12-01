@@ -10,7 +10,10 @@
 //! in a transaction that it rolls back, it makes a temporary table with
 //! the default, or a temporary partition with the bound, and reads it
 //! back with `pg_get_expr`, as pg_dump does. When the result is the
-//! value of the database, the project value is that value. When the
+//! value of the database, the project value is that value. The server
+//! also deparses the bound of the database, because pull keeps `true`
+//! and `'true'` as the same string, and the two results must be the
+//! same. When the
 //! server cannot make the temporary table, deploy compares the value
 //! as text.
 //!
@@ -165,7 +168,8 @@ enum Pending<'a> {
         column: usize,
         stored: &'a Value,
     },
-    /// The bound of partition `partition` of table `index`
+    /// The bound of partition `partition` of table `index`, with two
+    /// probes: the project bound and the database bound
     Bound {
         index: usize,
         partition: usize,
@@ -239,10 +243,16 @@ pub(super) fn deparse(
             {
                 continue;
             }
-            let Some(item) = bound_probe(items.len(), table, by, p) else {
+            // pull keeps `true` and `'true'` as the same string, thus
+            // the server deparses the database bound too
+            let (Some(item), Some(db_item)) = (
+                bound_probe(items.len(), table, by, p),
+                bound_probe(items.len() + 1, table, by, stored),
+            ) else {
                 continue;
             };
             items.push(item);
+            items.push(db_item);
             pending.push(Pending::Bound {
                 index,
                 partition,
@@ -264,24 +274,26 @@ pub(super) fn deparse(
             return;
         }
     };
-    for (pending, result) in pending.into_iter().zip(results) {
-        let deparsed = match result {
-            Ok(deparsed) => deparsed,
-            Err((reason, detail)) => {
-                log::warn!(
-                    "Cannot deparse a column default or partition bound on \
-                     the server ({reason}); deploy compares it as text"
-                );
-                log::debug!("psql output: {detail}");
-                continue;
-            }
-        };
+    let mut results = results.into_iter();
+    let mut next = || match results.next()? {
+        Ok(deparsed) => Some(deparsed),
+        Err((reason, detail)) => {
+            log::warn!(
+                "Cannot deparse a column default or partition bound on the \
+                 server ({reason}); deploy compares it as text"
+            );
+            log::debug!("psql output: {detail}");
+            None
+        }
+    };
+    for pending in pending {
         match pending {
             Pending::Default {
                 index,
                 column,
                 stored,
             } => {
+                let Some(deparsed) = next() else { continue };
                 if Some(canonical_casts(&deparsed))
                     != stored.as_str().map(canonical_casts)
                 {
@@ -299,7 +311,8 @@ pub(super) fn deparse(
                 partition,
                 stored,
             } => {
-                if deparsed != render_partition_for_values(stored) {
+                let (deparsed, db) = (next(), next());
+                if deparsed.is_none() || deparsed != db {
                     continue;
                 }
                 if let Definition::Table(table) =
@@ -421,11 +434,18 @@ fn child_shape(create: &str, n: usize, p: &TablePartition) -> bool {
     {
         return false;
     }
+    // build writes a missing range value as MINVALUE or MAXVALUE
+    let size = |v: &Option<Value>| match v {
+        Some(Value::Array(values)) => values.len(),
+        _ => 1,
+    };
     let kind = |p: &TablePartition| {
         (
             p.default == Some(true),
             p.for_values_in.as_ref().map(Vec::len),
             p.for_values_from.is_some() || p.for_values_to.is_some(),
+            size(&p.for_values_from),
+            size(&p.for_values_to),
             p.for_values_with.clone(),
         )
     };
@@ -451,7 +471,8 @@ fn time_literal(sql: &str) -> bool {
 
 /// Whether each value of the bound of `p` is a literal. Build writes a
 /// string as a quoted literal (or MINVALUE or MAXVALUE in a range), and
-/// a number, a boolean or null as it is. A list or an object is not a
+/// a number, a boolean or null as it is. A list in a range is the
+/// literals of a multi-column key. Another list or an object is not a
 /// literal, and a hash bound is only `MODULUS m, REMAINDER r`
 fn literal_bound(p: &TablePartition) -> bool {
     let literal = |v: &Value| {
@@ -460,12 +481,12 @@ fn literal_bound(p: &TablePartition) -> bool {
             Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null
         )
     };
-    p.for_values_in
-        .iter()
-        .flatten()
-        .chain(&p.for_values_from)
-        .chain(&p.for_values_to)
-        .all(literal)
+    let tuple = |v: &Value| match v {
+        Value::Array(values) => values.iter().all(literal),
+        other => literal(other),
+    };
+    p.for_values_in.iter().flatten().all(literal)
+        && p.for_values_from.iter().chain(&p.for_values_to).all(tuple)
         && p.for_values_with.as_deref().is_none_or(|with| {
             let part = |text: &str, word: &str| {
                 matches!(
@@ -562,6 +583,22 @@ mod tests {
         p.for_values_with = Some("MODULUS 4, REMAINDER 0".into());
         assert!(literal_bound(&p));
         assert!(child_shape(&child(&p), 0, &p));
+    }
+
+    /// A list in a range is the values of a multi-column key, and the
+    /// child must have the same number of values
+    #[test]
+    fn accepts_a_multi_column_range_bound() {
+        let mut p = range_partition();
+        p.for_values_from = Some(json!([2020, "MINVALUE"]));
+        p.for_values_to = Some(json!([2021, "it's"]));
+        assert!(literal_bound(&p));
+        assert!(child_shape(&child(&p), 0, &p));
+        let mut other = p.clone();
+        other.for_values_to = Some(json!([2021, 1, 2]));
+        assert!(!child_shape(&child(&other), 0, &p));
+        p.for_values_to = Some(json!([2021, ["a"]]));
+        assert!(!literal_bound(&p));
     }
 
     #[test]

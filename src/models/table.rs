@@ -757,8 +757,9 @@ impl ConstraintColumns {
                 let include = include.clone().filter(|i| !i.is_empty());
                 let nulls_not_distinct = true_only(*nulls_not_distinct);
                 let without_overlaps = true_only(*without_overlaps);
-                let deferrable = true_only(*deferrable);
                 let initially_deferred = true_only(*initially_deferred);
+                // PostgreSQL makes an INITIALLY DEFERRED key DEFERRABLE
+                let deferrable = true_only(*deferrable).or(initially_deferred);
                 if name.is_none()
                     && include.is_none()
                     && nulls_not_distinct.is_none()
@@ -2070,5 +2071,38 @@ mod tests {
             serde_json::json!({"row_level_security": {"enabled": false}}),
         );
         assert_eq!(db.without_unmanaged_security(&managed), db);
+    }
+
+    /// INITIALLY DEFERRED makes a key DEFERRABLE, as PostgreSQL does,
+    /// so a written key with only `initially_deferred` matches the
+    /// pulled key
+    #[test]
+    fn initially_deferred_key_is_canonically_deferrable() {
+        let key =
+            |deferrable, initially_deferred| ConstraintColumns::Detailed {
+                name: None,
+                columns: vec!["id".into()],
+                include: None,
+                nulls_not_distinct: None,
+                without_overlaps: None,
+                deferrable,
+                initially_deferred,
+            };
+        assert_eq!(
+            key(None, Some(true)).canonical(),
+            key(Some(true), Some(true)).canonical()
+        );
+        assert_eq!(
+            key(Some(true), Some(true)).canonical(),
+            key(Some(true), Some(true))
+        );
+        assert_eq!(
+            key(None, None).canonical(),
+            ConstraintColumns::Columns(vec!["id".into()])
+        );
+        assert_eq!(
+            key(Some(false), Some(false)).canonical(),
+            ConstraintColumns::Columns(vec!["id".into()])
+        );
     }
 }
