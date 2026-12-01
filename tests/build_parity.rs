@@ -2923,3 +2923,47 @@ fn renders_key_deferral() {
         assert!(defn.contains(expected), "{expected:?} in {defn}");
     }
 }
+
+/// Deviation 147: a tablespace name that needs quotes renders as a
+/// quoted identifier. The Python wrote the name as is, which
+/// PostgreSQL refuses (`fast disk`) or reads as a different
+/// tablespace (`FastDisk`). A plain name renders unchanged.
+#[test]
+fn quotes_tablespace_names() {
+    let inventory = vec![Item {
+        id: 0,
+        desc: ObjectType::Table,
+        definition: Definition::Table(
+            serde_json::from_value(serde_json::json!({
+                "name": "spaced", "schema": "test", "owner": "postgres",
+                "columns": [{"name": "id", "data_type": "integer"}],
+                "primary_key": {"columns": ["id"]},
+                "tablespace": "fast disk",
+                "index_tablespace": "FastDisk",
+            }))
+            .unwrap(),
+        ),
+        dependencies: BTreeSet::new(),
+    }];
+    let project = project::Project {
+        name: "tablespace_quotes".into(),
+        superuser: "postgres".into(),
+        default_schema: "public".into(),
+        path: std::path::PathBuf::new(),
+        settings: Default::default(),
+        inventory,
+    };
+    let dump = build::assemble(&project).unwrap().dump;
+    let defn = dump
+        .entries()
+        .iter()
+        .find(|e| e.desc.as_str() == "TABLE")
+        .and_then(|e| e.defn.as_deref())
+        .unwrap();
+    for expected in [
+        "USING INDEX TABLESPACE \"FastDisk\"",
+        "TABLESPACE \"fast disk\"",
+    ] {
+        assert!(defn.contains(expected), "{expected:?} in {defn}");
+    }
+}

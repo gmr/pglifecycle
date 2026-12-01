@@ -477,6 +477,13 @@
 //!      Python model had no deferral for these keys, so a deferrable
 //!      key was built as not deferrable. No test-project key is
 //!      deferrable.
+//! 147. The tablespace name after `TABLESPACE` and `USING INDEX
+//!      TABLESPACE` (table, materialized view, index and key) renders
+//!      as a quoted identifier when it needs quotes, so `fast disk`
+//!      renders as `"fast disk"`. Pull keeps the name without quotes,
+//!      and the Python wrote it as is, which PostgreSQL refuses or
+//!      reads as a different tablespace. A plain name renders as
+//!      before; the test-project tablespace `temp` is plain.
 
 pub(crate) mod acls;
 mod calls;
@@ -2018,7 +2025,7 @@ impl Builder {
         }
         if let Some(tablespace) = &d.tablespace {
             create.push("TABLESPACE".into());
-            create.push(tablespace.clone());
+            create.push(quote_ident(tablespace));
         }
         create.push("AS".into());
         // the entry adds the `;` (deviation 86)
@@ -2764,7 +2771,7 @@ impl Builder {
             }
             if let Some(tablespace) = &d.tablespace {
                 create.push("TABLESPACE".into());
-                create.push(tablespace.clone());
+                create.push(quote_ident(tablespace));
             }
             // column attributes follow the CREATE, as pg_dump writes
             // them
@@ -4525,7 +4532,7 @@ pub(crate) fn render_index(index: &Index, table_name: &str) -> Vec<String> {
     }
     if let Some(tablespace) = &index.tablespace {
         create.push("TABLESPACE".into());
-        create.push(tablespace.clone());
+        create.push(quote_ident(tablespace));
     }
     if let Some(where_clause) = &index.where_clause {
         create.push("WHERE".into());
@@ -4975,7 +4982,10 @@ pub(crate) fn render_constraint(
         ));
     }
     if let Some(tablespace) = tablespace {
-        sql.push(format!("USING INDEX TABLESPACE {tablespace}"));
+        sql.push(format!(
+            "USING INDEX TABLESPACE {}",
+            quote_ident(tablespace)
+        ));
     }
     if let ConstraintColumns::Detailed {
         deferrable,
@@ -6904,6 +6914,36 @@ mod tests {
             "CREATE TABLE test.widgets ( id bigint NOT NULL, PRIMARY KEY \
              (id) USING INDEX TABLESPACE fastdisk );\n"
         );
+    }
+
+    /// Deviation 147: a tablespace name that needs quotes renders
+    /// quoted; a plain name renders unchanged (the tests above)
+    #[test]
+    fn renders_tablespace_names_that_need_quotes() {
+        let mut table = base_table("widgets");
+        table.columns = Some(vec![column("id", "bigint", true)]);
+        table.primary_key =
+            Some(ConstraintColumns::Columns(vec!["id".into()]));
+        table.tablespace = Some("fast disk".into());
+        table.index_tablespace = Some("FastDisk".into());
+        table.indexes = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "widgets_id",
+                "columns": [{"name": "id"}],
+                "tablespace": "fast disk",
+            }))
+            .unwrap(),
+        ]);
+        let item = table_item(1, table);
+        let defn = table_defn(&item, libpgdump::ObjectType::Table, "widgets");
+        assert!(defn.contains("TABLESPACE \"fast disk\""), "{defn}");
+        assert!(
+            defn.contains("USING INDEX TABLESPACE \"FastDisk\""),
+            "{defn}"
+        );
+        let defn =
+            table_defn(&item, libpgdump::ObjectType::Index, "widgets_id");
+        assert!(defn.contains("TABLESPACE \"fast disk\""), "{defn}");
     }
 
     #[test]
