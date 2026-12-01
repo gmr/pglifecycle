@@ -160,6 +160,19 @@ in the project, the query is not one SQL statement, the role has no
 `TEMP` privilege, or `psql` cannot connect), deploy writes a warning
 that names the view and compares the formatted text. With `--dump`, deploy compares the formatted text.
 
+PostgreSQL also keeps a column default and a partition bound in its own
+form: a default `'x'` on a text column becomes `'x'::text`, and a RANGE
+bound `'2020-01-01'` on a timestamp key becomes `'2020-01-01 00:00:00'`.
+Against a live database, deploy gives each default and bound that is
+different from the database to the server in the same session. It
+makes a temporary table with the default, or a temporary partition with
+the bound, and reads it with `pg_get_expr`, as `pg_dump` does. When the
+result is the value of the database, the value is not a change. Deploy
+sends a statement only when it parses as the temporary table that
+deploy makes, and a bound only when each value is a literal. When it
+does not send the value, when the server cannot make the temporary
+table, or with `--dump`, deploy compares the text.
+
 | Option | Description |
 | --- | --- |
 | `-D, --dump FILE` | Compare against a `pg_dump -Fc` file instead of connecting |

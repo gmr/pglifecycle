@@ -192,7 +192,8 @@ fn one_statement(create: &str) -> bool {
 /// The psql script that deparses each pending query. All statements
 /// are in one transaction that the script rolls back. Each query has
 /// its savepoint, thus an error stops only that query. The session
-/// settings are those of the deploy script (see `render_script`)
+/// settings are those of the deploy script (see `render_script`), and
+/// the output settings of pg_dump, thus a value deparses as in the dump
 fn script(items: &[(String, String)], role: Option<&str>) -> String {
     let mut script = String::from("SET client_encoding = 'UTF8';\nBEGIN;\n");
     if let Some(role) = role {
@@ -200,7 +201,9 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
     }
     script.push_str(
         "SET LOCAL search_path = '';\n\
-         SET LOCAL standard_conforming_strings = on;\n",
+         SET LOCAL standard_conforming_strings = on;\n\
+         SET LOCAL DateStyle = ISO;\n\
+         SET LOCAL extra_float_digits = 3;\n",
     );
     for (n, (statement, result)) in items.iter().enumerate() {
         script.push_str(&format!(
@@ -234,6 +237,13 @@ fn script(items: &[(String, String)], role: Option<&str>) -> String {
 /// the DO statement stops with that error. A view only analyzes the
 /// query; the server does not plan or run it
 pub(crate) fn execute(create: &str) -> String {
+    execute_like(create, "CREATE TEMP VIEW pglifecycle_one AS SELECT 1")
+}
+
+/// [`execute`] for a statement of another kind: the error for `create`
+/// must be the error for `reference`, a known statement of that kind
+/// with no quote in it
+pub(crate) fn execute_like(create: &str, reference: &str) -> String {
     let inner = dollar_tag(create, "pgl_q");
     let outer = dollar_tag(create, "pgl_o");
     // `create` ends with a line break, thus the end of the query and
@@ -242,8 +252,8 @@ pub(crate) fn execute(create: &str) -> String {
         "DO {outer} DECLARE c pg_catalog.refcursor; \
          one pg_catalog.text; got pg_catalog.text; \
          q pg_catalog.text := {inner}{create}{inner}; BEGIN \
-         BEGIN OPEN c FOR EXECUTE 'CREATE TEMP VIEW pglifecycle_one AS \
-         SELECT 1'; EXCEPTION WHEN invalid_cursor_definition THEN \
+         BEGIN OPEN c FOR EXECUTE '{reference}'; \
+         EXCEPTION WHEN invalid_cursor_definition THEN \
          one := SQLERRM; END; \
          BEGIN OPEN c FOR EXECUTE q; EXCEPTION WHEN \
          invalid_cursor_definition THEN got := SQLERRM; END; \
