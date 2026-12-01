@@ -4993,6 +4993,20 @@ pub(crate) fn render_constraint(
     sql.join(" ")
 }
 
+/// The tablespace for the index that backs a `kind` key on `table`.
+/// The model holds one table-wide `index_tablespace`: the primary key
+/// always takes it, and a unique constraint takes it only when the
+/// table has no primary key
+pub(crate) fn key_tablespace<'a>(
+    table: &'a Table,
+    kind: &str,
+) -> Option<&'a str> {
+    table
+        .index_tablespace
+        .as_deref()
+        .filter(|_| kind == "PRIMARY KEY" || table.primary_key.is_none())
+}
+
 /// UNIQUE / PRIMARY KEY constraints shared by the plain and typed
 /// (`OF type`) forms of `CREATE TABLE`. Foreign keys are not here:
 /// they are separate archive entries (deviation 14). `index_tablespace`
@@ -5006,17 +5020,17 @@ fn push_table_constraints(
     inner: &mut Vec<String>,
 ) {
     for constraint in table.unique_constraints.as_deref().unwrap_or_default() {
-        let tablespace = table
-            .index_tablespace
-            .as_deref()
-            .filter(|_| table.primary_key.is_none());
-        inner.push(render_constraint("UNIQUE", constraint, tablespace));
+        inner.push(render_constraint(
+            "UNIQUE",
+            constraint,
+            key_tablespace(table, "UNIQUE"),
+        ));
     }
     if let Some(primary_key) = &table.primary_key {
         inner.push(render_constraint(
             "PRIMARY KEY",
             primary_key,
-            table.index_tablespace.as_deref(),
+            key_tablespace(table, "PRIMARY KEY"),
         ));
     }
     // PostgreSQL 18+ table-level NOT NULL, which pg_dump writes ahead

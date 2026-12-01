@@ -1957,7 +1957,11 @@ fn constraints(
         destructive: replaced.contains(&key_name(&repo.name, key, suffix)),
         ..Alter::new(format!(
             "ALTER TABLE {table} ADD {};\n",
-            build::render_constraint(kind, key, None)
+            build::render_constraint(
+                kind,
+                key,
+                build::key_tablespace(repo, kind)
+            )
         ))
     };
     if repo.primary_key != db.primary_key
@@ -3471,6 +3475,28 @@ mod tests {
         );
         assert!(alters[0].destructive && alters[1].destructive);
         assert_eq!(alters[0].drops_key.as_deref(), Some("users_pkey"));
+    }
+
+    /// A key re-added for a deferral-only change keeps the index
+    /// tablespace of the table, as `build` renders it
+    #[test]
+    fn deferral_change_keeps_index_tablespace() {
+        let mut repo = base_table();
+        repo["index_tablespace"] = serde_json::json!("fastdisk");
+        repo["primary_key"] =
+            serde_json::json!({"columns": ["id"], "deferrable": true});
+        let mut db = base_table();
+        db["index_tablespace"] = serde_json::json!("fastdisk");
+        db["primary_key"] = serde_json::json!(["id"]);
+        let alters = statements(table(&parse_table(repo), &parse_table(db)));
+        assert_eq!(
+            sql(&alters),
+            vec![
+                "ALTER TABLE test.users DROP CONSTRAINT users_pkey;\n",
+                "ALTER TABLE test.users ADD PRIMARY KEY (id) \
+                 USING INDEX TABLESPACE fastdisk DEFERRABLE;\n",
+            ]
+        );
     }
 
     /// The comment on a replacement primary key with a new name is
