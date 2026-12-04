@@ -158,7 +158,8 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         database::statements(&project.settings, &assembly);
     plan.included.extend(settings);
     plan.resets = resets;
-    plan.kept_partitions = kept_partitions;
+    plan.kept_partitions =
+        undropped_partitions(&project, &resolutions, kept_partitions, args);
     task.finish();
     report(&diff, &plan, &assembly);
     // a --dump file has no roles, thus only a live database is checked
@@ -322,6 +323,55 @@ fn resolutions(
         .collect();
     no_inherit_children(project, diff, &mut resolutions);
     resolutions
+}
+
+/// The names of the kept partitions that the plan does not drop. With
+/// `--allow-drop`, the plan drops each table that it makes again, and
+/// PostgreSQL drops the partitions of the table with it: also the
+/// partitions that deploy keeps, and the tables that the project has as
+/// partitions of the table
+fn undropped_partitions(
+    project: &project::Project,
+    resolutions: &BTreeMap<usize, Resolution>,
+    kept: Vec<(ObjectKey, String)>,
+    args: &cli::Deploy,
+) -> Vec<String> {
+    let mut dropped = BTreeSet::new();
+    if args.allow_drop {
+        for item in &project.inventory {
+            if matches!(item.definition, Definition::Table(_))
+                && resolutions.get(&item.id).is_some_and(Resolution::replaces)
+            {
+                dropped.insert(ObjectKey::new(item.desc, &item.definition));
+            }
+        }
+        // a partition of a dropped table is dropped with it
+        let mut grew = !dropped.is_empty();
+        while grew {
+            grew = false;
+            for item in &project.inventory {
+                let Definition::Table(table) = &item.definition else {
+                    continue;
+                };
+                let key = ObjectKey::new(item.desc, &item.definition);
+                if !dropped.contains(&key) {
+                    continue;
+                }
+                for partition in table.partitions.iter().flatten() {
+                    let key = ObjectKey {
+                        desc: item.desc,
+                        schema: partition.schema.clone(),
+                        name: partition.name.clone(),
+                    };
+                    grew |= dropped.insert(key);
+                }
+            }
+        }
+    }
+    kept.into_iter()
+        .filter(|(parent, _)| !dropped.contains(parent))
+        .map(|(_, name)| name)
+        .collect()
 }
 
 /// Add to the in-place statements of a changed parent table the DROP
@@ -4995,6 +5045,66 @@ mod tests {
         assert_eq!(
             drop_sql(&key, Some(&definition)),
             "DROP USER MAPPING IF EXISTS FOR PUBLIC SERVER srv;\n"
+        );
+    }
+
+    /// With --allow-drop, a kept partition of a table that the plan
+    /// drops and makes again is not kept: PostgreSQL drops it with the
+    /// table, also through a partition that the project has. Without
+    /// --allow-drop, the drop is withheld and the partition is kept
+    #[test]
+    fn partition_of_a_dropped_table_is_not_kept() {
+        let table = |value: serde_json::Value| Item {
+            id: value["id"].as_u64().unwrap() as usize,
+            desc: constants::ObjectType::Table,
+            definition: Definition::Table(
+                serde_json::from_value(value["table"].clone()).unwrap(),
+            ),
+            dependencies: BTreeSet::new(),
+        };
+        let project = project::Project {
+            name: "parts".into(),
+            superuser: "postgres".into(),
+            default_schema: "public".into(),
+            path: std::path::PathBuf::new(),
+            settings: Default::default(),
+            inventory: vec![
+                table(serde_json::json!({"id": 0, "table": {
+                    "name": "a", "schema": "test", "owner": "o",
+                    "partitions": [{"name": "a_1", "schema": "test",
+                                    "default": true}],
+                }})),
+                table(serde_json::json!({"id": 1, "table": {
+                    "name": "a_1", "schema": "test", "owner": "o",
+                }})),
+                table(serde_json::json!({"id": 2, "table": {
+                    "name": "b", "schema": "test", "owner": "o",
+                }})),
+            ],
+        };
+        let key = |name: &str| ObjectKey {
+            desc: constants::ObjectType::Table,
+            schema: "test".into(),
+            name: name.into(),
+        };
+        let kept = vec![
+            (key("a_1"), String::from("test.a_1x")),
+            (key("b"), String::from("test.b_x")),
+        ];
+        let resolutions = BTreeMap::from([(0, Resolution::Replace)]);
+        let args = |argv: &[&str]| match cli::Cli::parse_from(argv).action {
+            cli::Action::Deploy(deploy) => deploy,
+            _ => unreachable!("parsed the deploy subcommand"),
+        };
+        let allow = args(&["pglifecycle", "deploy", "--allow-drop", "p"]);
+        assert_eq!(
+            undropped_partitions(&project, &resolutions, kept.clone(), &allow),
+            ["test.b_x"]
+        );
+        let withheld = args(&["pglifecycle", "deploy", "p"]);
+        assert_eq!(
+            undropped_partitions(&project, &resolutions, kept, &withheld),
+            ["test.a_1x", "test.b_x"]
         );
     }
 }

@@ -309,11 +309,13 @@ pub fn diff(project: &Project, assembly: &Assembly) -> Diff {
 /// [`diff`], but the database keeps each partition that the project
 /// does not have, for example a dated partition that a job makes at
 /// runtime. The result has the names of these partitions, which the
-/// plan does not drop or detach
+/// plan does not drop or detach, each with the key of the project's
+/// table that it is a partition of (directly, or through other kept
+/// partitions)
 pub fn diff_keeping_partitions(
     project: &Project,
     assembly: &Assembly,
-) -> (Diff, Vec<String>) {
+) -> (Diff, Vec<(ObjectKey, String)>) {
     let mut database = database_index(assembly);
     let (kept, implied) = without_unlisted_partitions(project, &mut database);
     (diff_database(project, database, &implied), kept)
@@ -730,13 +732,14 @@ fn unfold_partition(
 /// does not have as tables go with it, and so do the sequences that
 /// the columns of these tables own, and the schemas of these partitions
 /// and sequences that the project does not have. Returns the qualified
-/// names of the partitions, and, by the key of each table, the indexes
+/// names of the partitions, each with the key of the project's table
+/// that it is a partition of, and, by the key of each table, the indexes
 /// of the table that an index of each of its partitions is attached to
 /// (see [`fold_implied_partitions`])
 fn without_unlisted_partitions(
     project: &Project,
     database: &mut BTreeMap<ObjectKey, Definition>,
-) -> (Vec<String>, KeptIndexes) {
+) -> (Vec<(ObjectKey, String)>, KeptIndexes) {
     use super::alter::parent_index;
     let listed: BTreeSet<ObjectKey> = project
         .inventory
@@ -765,29 +768,38 @@ fn without_unlisted_partitions(
         };
         implied.entry(parent.clone()).or_default().push(parents);
     }
-    let mut partitions: Vec<_> = taken.into_iter().map(|(_, p)| p).collect();
+    let mut partitions = taken;
     let mut index = 0;
-    while let Some(partition) = partitions.get(index).cloned() {
+    while let Some((parent, partition)) = partitions.get(index).cloned() {
         index += 1;
         let key = table_object_key(&partition.schema, &partition.name);
         if let Some(Definition::Table(table)) = database.remove(&key) {
-            partitions.extend(table.partitions.into_iter().flatten().filter(
-                |p| !listed.contains(&table_object_key(&p.schema, &p.name)),
-            ));
+            partitions.extend(
+                table
+                    .partitions
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| {
+                        !listed.contains(&table_object_key(&p.schema, &p.name))
+                    })
+                    .map(|p| (parent.clone(), p)),
+            );
         }
     }
-    let kept: Vec<String> = partitions
+    let kept: Vec<(ObjectKey, String)> = partitions
         .iter()
-        .map(|p| super::alter::qualified(&p.schema, &p.name))
+        .map(|(parent, p)| {
+            (parent.clone(), super::alter::qualified(&p.schema, &p.name))
+        })
         .collect();
     // the column names that a sequence's OWNED BY can give start with
     // the qualified name of the table and a period
     let prefixes: Vec<String> = kept
         .iter()
-        .map(|table| format!("{}.", super::alter::names::name(table)))
+        .map(|(_, table)| format!("{}.", super::alter::names::name(table)))
         .collect();
     let mut schemas: BTreeSet<String> =
-        partitions.iter().map(|p| p.schema.clone()).collect();
+        partitions.iter().map(|(_, p)| p.schema.clone()).collect();
     database.retain(|key, definition| {
         let Definition::Sequence(sequence) = definition else {
             return true;
@@ -4550,6 +4562,7 @@ mod tests {
         let mut assembly = Assembly::default();
         assembly.tables = vec![parent.clone(), child.clone()];
         let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
         assert_eq!(result.items[&0], Change::Unchanged);
         assert!(result.removed.is_empty(), "{:?}", result.removed);
         assert_eq!(kept, ["test.parted_1"]);
@@ -4562,6 +4575,7 @@ mod tests {
         let project = tables_project(vec![repo]);
         assembly.tables = vec![bounds];
         let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
         assert_eq!(result.items[&0], Change::Unchanged);
         assert_eq!(kept, ["test.parted_1"]);
 
@@ -4569,6 +4583,7 @@ mod tests {
         let project = tables_project(vec![bounds_only(&parent)]);
         assembly.tables = vec![parent, child];
         let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
         assert_eq!(result.items[&0], Change::Unchanged);
         assert!(kept.is_empty());
     }
@@ -4604,6 +4619,7 @@ mod tests {
             .unwrap(),
         ];
         let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
         assert_eq!(result.items[&0], Change::Unchanged);
         assert!(result.removed.is_empty(), "{:?}", result.removed);
         assert_eq!(kept, ["test.parted_1", "test.parted_1a"]);
