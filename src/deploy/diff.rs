@@ -719,19 +719,54 @@ fn unfold_partition(
 /// project has, that the project does not have: neither as a
 /// partition of the table nor as a table. The partition goes from its
 /// table and, when the database has it as a table of its own, that
-/// table goes too. Returns the qualified names of these partitions
+/// table goes too. The partitions of such a table that the project
+/// does not have as tables go with it, and so do the sequences that
+/// the columns of these tables own. Returns the qualified names of the
+/// partitions
 fn without_unlisted_partitions(
     project: &Project,
     database: &mut BTreeMap<ObjectKey, Definition>,
 ) -> Vec<String> {
-    take_unlisted_partitions(project, database, false)
-        .into_iter()
-        .map(|partition| {
-            database
-                .remove(&table_object_key(&partition.schema, &partition.name));
-            super::alter::qualified(&partition.schema, &partition.name)
+    let listed: BTreeSet<ObjectKey> = project
+        .inventory
+        .iter()
+        .filter(|item| {
+            matches!(item.desc, ObjectType::Table | ObjectType::Sequence)
         })
-        .collect()
+        .map(|item| ObjectKey::new(item.desc, &item.definition))
+        .collect();
+    let mut partitions = take_unlisted_partitions(project, database, false);
+    let mut index = 0;
+    while let Some(partition) = partitions.get(index).cloned() {
+        index += 1;
+        let key = table_object_key(&partition.schema, &partition.name);
+        if let Some(Definition::Table(table)) = database.remove(&key) {
+            partitions.extend(table.partitions.into_iter().flatten().filter(
+                |p| !listed.contains(&table_object_key(&p.schema, &p.name)),
+            ));
+        }
+    }
+    let kept: Vec<String> = partitions
+        .iter()
+        .map(|p| super::alter::qualified(&p.schema, &p.name))
+        .collect();
+    // the column names that a sequence's OWNED BY can give start with
+    // the qualified name of the table and a period
+    let prefixes: Vec<String> = kept
+        .iter()
+        .map(|table| format!("{}.", super::alter::names::name(table)))
+        .collect();
+    database.retain(|key, definition| {
+        let Definition::Sequence(sequence) = definition else {
+            return true;
+        };
+        listed.contains(key)
+            || !sequence.owned_by.as_deref().is_some_and(|column| {
+                let column = super::alter::names::name(column);
+                prefixes.iter().any(|prefix| column.starts_with(prefix))
+            })
+    });
+    kept
 }
 
 /// Remove from each partitioned table of the database the partitions
@@ -4487,6 +4522,42 @@ mod tests {
         let (result, kept) = diff_keeping_partitions(&project, &assembly);
         assert_eq!(result.items[&0], Change::Unchanged);
         assert!(kept.is_empty());
+    }
+
+    /// The partitions of a kept partition are kept with it, and so are
+    /// the sequences that the columns of these partitions own
+    #[test]
+    fn partitions_of_a_kept_partition_are_kept() {
+        let (parent, mut child) = pulled_partitions();
+        child.partitions = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "parted_1a", "schema": "test",
+                "for_values_from": 0, "for_values_to": 5,
+                "attached": true,
+            }))
+            .unwrap(),
+        ]);
+        let grandchild = models::Table {
+            name: String::from("parted_1a"),
+            partitions: None,
+            ..child.clone()
+        };
+        let mut repo = parent.clone();
+        repo.partitions = None;
+        let project = tables_project(vec![repo]);
+        let mut assembly = Assembly::default();
+        assembly.tables = vec![parent, child, grandchild];
+        assembly.sequences = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "parted_1a_id_seq", "schema": "test",
+                "owner": "postgres", "owned_by": "test.parted_1a.id",
+            }))
+            .unwrap(),
+        ];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert!(result.removed.is_empty(), "{:?}", result.removed);
+        assert_eq!(kept, ["test.parted_1", "test.parted_1a"]);
     }
 
     /// An attached partition gets each NOT NULL of its parent that it
