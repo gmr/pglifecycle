@@ -502,15 +502,18 @@ pub(crate) fn rebuild(
         );
     }
     for (entry, id) in whole {
-        let definition = project
-            .inventory
-            .iter()
-            .find(|item| item.id == id)
-            .map(|item| item.definition.clone())
-            .expect("a project item of the inventory");
-        // unchanged, so the project's copy is the database's
-        diff.changed.entry(id).or_insert(definition);
-        diff.items.insert(id, Change::Changed);
+        // keep the database side if present, else the project's copy.
+        // For an undiffable item that copy is raw sql, not the
+        // database's; the readers of `changed` read only tables
+        let database = diff.changed.get(&id).cloned().unwrap_or_else(|| {
+            project
+                .inventory
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.definition.clone())
+                .expect("a project item of the inventory")
+        });
+        diff.mark_changed(id, database);
         let before = match resolutions.remove(&id) {
             Some(Resolution::Rebuild { before, .. }) => before,
             _ => Vec::new(),
@@ -678,7 +681,7 @@ fn foreign_key<'a>(
         return Err(String::from("the project does not have its table"));
     };
     if diff.items.get(&id) == Some(&Change::Changed)
-        && !matches!(resolutions.get(&id), Some(Resolution::Statements(_)))
+        && !resolutions.get(&id).is_some_and(Resolution::in_place)
     {
         return Err(String::from("deploy drops and makes its table again"));
     }
@@ -858,8 +861,7 @@ fn rebuild_parts(
         }
         dependents.drops.entry(entry_id).or_default().push(drop);
     }
-    diff.items.insert(id, Change::Changed);
-    diff.changed.insert(id, database);
+    diff.mark_changed(id, database);
     resolutions.insert(id, resolution);
 }
 

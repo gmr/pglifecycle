@@ -163,6 +163,20 @@ pub(crate) enum Resolution {
     Rebuild { before: Vec<Alter>, drop: String },
 }
 
+impl Resolution {
+    /// True when the statements change the object in place
+    pub(crate) fn in_place(&self) -> bool {
+        matches!(self, Resolution::Statements(_))
+    }
+
+    /// True when deploy drops the object and makes it again.
+    /// [`Resolution::OrReplace`] is a third case: neither in place nor
+    /// a replacement
+    pub(crate) fn replaces(&self) -> bool {
+        matches!(self, Resolution::Replace | Resolution::Rebuild { .. })
+    }
+}
+
 /// The indexes of partitioned tables, as (schema, name), that deploy
 /// drops and makes again with the indexes of their partitions.
 /// PostgreSQL cannot drop a partition's index while it is attached,

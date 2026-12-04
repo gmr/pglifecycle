@@ -237,6 +237,16 @@ pub struct Diff {
     pub gated: BTreeSet<usize>,
 }
 
+impl Diff {
+    /// Classify item `id` as [`Change::Changed`], with `database` as
+    /// its database-side definition. It sets `items` and `changed`
+    /// together, so that a changed item always has both.
+    pub fn mark_changed(&mut self, id: usize, database: Definition) {
+        self.items.insert(id, Change::Changed);
+        self.changed.insert(id, database);
+    }
+}
+
 /// How deploy compares the objects of one type
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Compare {

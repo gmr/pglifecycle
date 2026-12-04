@@ -286,8 +286,7 @@ fn partition_index_groups(
         });
         if in_group {
             // unchanged, so the project's copy is the database's
-            diff.items.insert(item.id, Change::Changed);
-            diff.changed.insert(item.id, item.definition.clone());
+            diff.mark_changed(item.id, item.definition.clone());
         }
     }
     groups
@@ -352,9 +351,11 @@ fn no_inherit_children(
                 else {
                     continue;
                 };
-                match resolutions.get(&item.id) {
-                    Some(Resolution::Statements(_)) => (table, database),
-                    _ => (database, database),
+                if resolutions.get(&item.id).is_some_and(Resolution::in_place)
+                {
+                    (table, database)
+                } else {
+                    (database, database)
                 }
             }
             _ => continue,
@@ -833,15 +834,12 @@ fn plan(
         // makes a second index in the partition. It is withheld with a
         // rebuild of the partition
         if new_attach(entry, output, &entries_by_id, diff, resolutions) {
-            let rebuilt = owners.iter().any(|id| {
+            let not_in_place = owners.iter().any(|id| {
                 diff.items.get(id) == Some(&Change::Changed)
-                    && !matches!(
-                        resolutions.get(id),
-                        Some(Resolution::Statements(_))
-                    )
+                    && !resolutions.get(id).is_some_and(Resolution::in_place)
             });
             attaches.push((
-                rebuilt,
+                not_in_place,
                 Statement {
                     label,
                     sql: defn,
@@ -1083,10 +1081,7 @@ fn plan(
         // ALTERs reconcile their own children
         let replaced = owners.iter().any(|id| {
             diff.items.get(id) == Some(&Change::Changed)
-                && matches!(
-                    resolutions.get(id),
-                    Some(Resolution::Replace | Resolution::Rebuild { .. })
-                )
+                && resolutions.get(id).is_some_and(Resolution::replaces)
         });
         if replaced {
             if let Some(later) = inherited {
@@ -1219,7 +1214,7 @@ fn new_attach(
     match diff.items.get(id) {
         Some(Change::Added) => true,
         Some(Change::Changed) => {
-            matches!(resolutions.get(id), Some(Resolution::Statements(_)))
+            resolutions.get(id).is_some_and(Resolution::in_place)
                 && diff.changed.get(id).and_then(as_table).is_some_and(|db| {
                     !db.partitions.iter().flatten().any(|p| {
                         entry.namespace.as_deref() == Some(&p.schema)
@@ -1492,10 +1487,7 @@ fn rebuild_adds(
             quote_ident(&table.name)
         );
         column.starts_with(&prefix)
-            && matches!(
-                resolutions.get(id),
-                Some(Resolution::Replace | Resolution::Rebuild { .. })
-            )
+            && resolutions.get(id).is_some_and(Resolution::replaces)
             && !table.columns.iter().flatten().any(|c| {
                 name(&format!("{prefix}{}", quote_ident(&c.name))) == column
             })
@@ -1554,10 +1546,9 @@ fn created_entries(
         let added = output.item_ids.get(&entry.dump_id).is_some_and(|id| {
             match diff.items.get(id) {
                 Some(Change::Added) => true,
-                Some(Change::Changed) => matches!(
-                    resolutions.get(id),
-                    Some(Resolution::Replace | Resolution::Rebuild { .. })
-                ),
+                Some(Change::Changed) => {
+                    resolutions.get(id).is_some_and(Resolution::replaces)
+                }
                 _ => false,
             }
         });

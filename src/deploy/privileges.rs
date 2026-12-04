@@ -460,12 +460,8 @@ pub(crate) fn plan(
             }
         }
     }
-    let rebuilt = |id: &usize| {
-        matches!(
-            resolutions.get(id),
-            Some(Resolution::Replace | Resolution::Rebuild { .. })
-        )
-    };
+    let rebuilt =
+        |id: &usize| resolutions.get(id).is_some_and(Resolution::replaces);
     let stays = |id: &usize| match diff.items.get(id) {
         Some(Change::Unchanged | Change::Undiffable) => true,
         Some(Change::Changed) => !rebuilt(id),
