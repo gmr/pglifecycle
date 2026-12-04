@@ -471,7 +471,9 @@ makes and expires, and it holds rows. The rule applies to partitions
 of each strategy, and to partitions of a table that the project has:
 a table that deploy drops takes its partitions with it. The script
 header lists each kept partition, stderr gives their count, and they
-do not stop `--apply`. To drop them, give both `--allow-drop` and
+do not stop `--apply`. Deploy also keeps the schema of a kept
+partition when the project does not have that schema. To drop them,
+give both `--allow-drop` and
 `--allow-drop-partitions`. A partition that the project gives as a
 table, but not as a partition of its table, is detached, and is not
 kept.

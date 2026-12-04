@@ -184,4 +184,39 @@ expect_not_planned "^-- partitions kept" "a dropped partition is not kept"
 rm "${parted}" "${attached}"
 psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \
     -c "DROP TABLE test.parted_add, test.parted_add_3;"
+
+# a partition that a job makes, in a schema that the project does not
+# have, is kept with its schema; the index of its table is not made
+# again, because CREATE INDEX on the table attaches the index of the
+# partition
+kept="${WORKDIR}/project/tables/test/parted_keep.yaml"
+cat > "${kept}" <<YAML
+---
+name: parted_keep
+schema: test
+owner: postgres
+columns:
+- name: k
+  data_type: integer
+indexes:
+- name: parted_keep_k
+  columns:
+  - name: k
+partition:
+  type: RANGE
+  columns:
+  - k
+YAML
+./target/debug/pglifecycle deploy --apply -d "${TARGET_DB}" \
+    "${WORKDIR}/project"
+expect_empty_plan "a partitioned table with no partitions"
+psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \
+    -c "CREATE SCHEMA parted_jobs;" \
+    -c "CREATE TABLE parted_jobs.parted_keep_1 PARTITION OF \
+        test.parted_keep FOR VALUES FROM (0) TO (10);"
+expect_planned "^-- no changes" \
+    "a kept partition and its schema are not changed" --allow-drop
+rm "${kept}"
+psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \
+    -c "DROP TABLE test.parted_keep;" -c "DROP SCHEMA parted_jobs;"
 expect_empty_plan "the partition change step leaves the database unchanged"
