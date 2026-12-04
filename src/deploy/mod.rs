@@ -327,49 +327,26 @@ fn resolutions(
 
 /// The names of the kept partitions that the plan does not drop. With
 /// `--allow-drop`, the plan drops each table that it makes again, and
-/// PostgreSQL drops the partitions of the table with it: also the
-/// partitions that deploy keeps, and the tables that the project has as
-/// partitions of the table
+/// PostgreSQL drops the partitions that the database has in the table
+/// with it: also the partitions that deploy keeps
 fn undropped_partitions(
     project: &project::Project,
     resolutions: &BTreeMap<usize, Resolution>,
-    kept: Vec<(ObjectKey, String)>,
+    kept: Vec<(Vec<ObjectKey>, String)>,
     args: &cli::Deploy,
 ) -> Vec<String> {
-    let mut dropped = BTreeSet::new();
-    if args.allow_drop {
-        for item in &project.inventory {
-            if matches!(item.definition, Definition::Table(_))
+    let dropped: BTreeSet<ObjectKey> = project
+        .inventory
+        .iter()
+        .filter(|item| {
+            args.allow_drop
+                && matches!(item.definition, Definition::Table(_))
                 && resolutions.get(&item.id).is_some_and(Resolution::replaces)
-            {
-                dropped.insert(ObjectKey::new(item.desc, &item.definition));
-            }
-        }
-        // a partition of a dropped table is dropped with it
-        let mut grew = !dropped.is_empty();
-        while grew {
-            grew = false;
-            for item in &project.inventory {
-                let Definition::Table(table) = &item.definition else {
-                    continue;
-                };
-                let key = ObjectKey::new(item.desc, &item.definition);
-                if !dropped.contains(&key) {
-                    continue;
-                }
-                for partition in table.partitions.iter().flatten() {
-                    let key = ObjectKey {
-                        desc: item.desc,
-                        schema: partition.schema.clone(),
-                        name: partition.name.clone(),
-                    };
-                    grew |= dropped.insert(key);
-                }
-            }
-        }
-    }
+        })
+        .map(|item| ObjectKey::new(item.desc, &item.definition))
+        .collect();
     kept.into_iter()
-        .filter(|(parent, _)| !dropped.contains(parent))
+        .filter(|(tables, _)| !tables.iter().any(|t| dropped.contains(t)))
         .map(|(_, name)| name)
         .collect()
 }
@@ -5050,7 +5027,9 @@ mod tests {
 
     /// With --allow-drop, a kept partition of a table that the plan
     /// drops and makes again is not kept: PostgreSQL drops it with the
-    /// table, also through a partition that the project has. Without
+    /// table, also through a partition that the database has. A table
+    /// that only the project has as a partition of the dropped table
+    /// is not dropped with it, thus its partitions stay kept. Without
     /// --allow-drop, the drop is withheld and the partition is kept
     #[test]
     fn partition_of_a_dropped_table_is_not_kept() {
@@ -5072,7 +5051,9 @@ mod tests {
                 table(serde_json::json!({"id": 0, "table": {
                     "name": "a", "schema": "test", "owner": "o",
                     "partitions": [{"name": "a_1", "schema": "test",
-                                    "default": true}],
+                                    "default": true},
+                                   {"name": "b", "schema": "test",
+                                    "for_values_in": [1]}],
                 }})),
                 table(serde_json::json!({"id": 1, "table": {
                     "name": "a_1", "schema": "test", "owner": "o",
@@ -5088,8 +5069,8 @@ mod tests {
             name: name.into(),
         };
         let kept = vec![
-            (key("a_1"), String::from("test.a_1x")),
-            (key("b"), String::from("test.b_x")),
+            (vec![key("a_1"), key("a")], String::from("test.a_1x")),
+            (vec![key("b")], String::from("test.b_x")),
         ];
         let resolutions = BTreeMap::from([(0, Resolution::Replace)]);
         let args = |argv: &[&str]| match cli::Cli::parse_from(argv).action {

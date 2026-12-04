@@ -309,13 +309,14 @@ pub fn diff(project: &Project, assembly: &Assembly) -> Diff {
 /// [`diff`], but the database keeps each partition that the project
 /// does not have, for example a dated partition that a job makes at
 /// runtime. The result has the names of these partitions, which the
-/// plan does not drop or detach, each with the key of the project's
-/// table that it is a partition of (directly, or through other kept
-/// partitions)
+/// plan does not drop or detach, each with the keys of the tables that
+/// the database has it in: the project's table that it is a partition
+/// of (directly, or through other kept partitions), and the tables that
+/// this table is a partition of in the database
 pub fn diff_keeping_partitions(
     project: &Project,
     assembly: &Assembly,
-) -> (Diff, Vec<(ObjectKey, String)>) {
+) -> (Diff, Vec<(Vec<ObjectKey>, String)>) {
     let mut database = database_index(assembly);
     let (kept, implied) = without_unlisted_partitions(project, &mut database);
     (diff_database(project, database, &implied), kept)
@@ -732,15 +733,29 @@ fn unfold_partition(
 /// does not have as tables go with it, and so do the sequences that
 /// the columns of these tables own, and the schemas of these partitions
 /// and sequences that the project does not have. Returns the qualified
-/// names of the partitions, each with the key of the project's table
-/// that it is a partition of, and, by the key of each table, the indexes
+/// names of the partitions, each with the keys of the tables that the
+/// database has it in (see [`diff_keeping_partitions`]), and, by the
+/// key of each table, the indexes
 /// of the table that an index of each of its partitions is attached to
 /// (see [`fold_implied_partitions`])
 fn without_unlisted_partitions(
     project: &Project,
     database: &mut BTreeMap<ObjectKey, Definition>,
-) -> (Vec<(ObjectKey, String)>, KeptIndexes) {
+) -> (Vec<(Vec<ObjectKey>, String)>, KeptIndexes) {
     use super::alter::parent_index;
+    // the table that the database has each partition in
+    let attached_to: BTreeMap<ObjectKey, ObjectKey> = database
+        .iter()
+        .filter_map(|(key, definition)| match definition {
+            Definition::Table(table) => Some((key, table)),
+            _ => None,
+        })
+        .flat_map(|(key, table)| {
+            table.partitions.iter().flatten().map(move |p| {
+                (table_object_key(&p.schema, &p.name), key.clone())
+            })
+        })
+        .collect();
     let listed: BTreeSet<ObjectKey> = project
         .inventory
         .iter()
@@ -786,10 +801,18 @@ fn without_unlisted_partitions(
             );
         }
     }
-    let kept: Vec<(ObjectKey, String)> = partitions
+    let kept: Vec<(Vec<ObjectKey>, String)> = partitions
         .iter()
         .map(|(parent, p)| {
-            (parent.clone(), super::alter::qualified(&p.schema, &p.name))
+            let mut tables = vec![parent.clone()];
+            while let Some(table) = tables
+                .last()
+                .and_then(|key| attached_to.get(key))
+                .filter(|key| !tables.contains(key))
+            {
+                tables.push(table.clone());
+            }
+            (tables, super::alter::qualified(&p.schema, &p.name))
         })
         .collect();
     // the column names that a sequence's OWNED BY can give start with
