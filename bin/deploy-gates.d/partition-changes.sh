@@ -4,8 +4,9 @@
 # rebuild of the table. The data of the table stays. An attached
 # partition gets the NOT NULL of its parent, which ATTACH PARTITION
 # needs, also when its file does not give it. A partition that the
-# project does not have is dropped, or detached when the project keeps
-# its table. Both are destructive.
+# project does not have is kept unless --allow-drop-partitions; with it,
+# the partition is dropped. A partition whose table the project keeps
+# is detached. Drops and detaches are destructive.
 
 parted="${WORKDIR}/project/tables/test/parted_add.yaml"
 attached="${WORKDIR}/project/tables/test/parted_add_3.yaml"
@@ -134,17 +135,23 @@ expect_empty_plan "new partitions are made and attached"
 write_parted_add_3 "  nullable: false"
 expect_empty_plan "an attached partition has the NOT NULL of its parent"
 
-# an attached partition that the project does not have is dropped,
-# not detached
+# an attached partition that the project does not have is kept, even
+# with --allow-drop; with --allow-drop-partitions it is dropped, not
+# detached
 write_parted_add "${two}"
 rm "${attached}"
+expect_planned "^-- partitions kept: 1 " \
+    "a removed attached partition is kept" --allow-drop
+expect_not_planned "^DROP TABLE" "a kept partition is not dropped"
 expect_planned "^DROP TABLE .*test.parted_add_3" \
-    "a removed attached partition is dropped" --allow-drop
+    "a removed attached partition is dropped" \
+    "--allow-drop --allow-drop-partitions"
 expect_not_planned "DETACH PARTITION" \
     "a dropped partition is not detached"
-./target/debug/pglifecycle deploy --apply --allow-drop -d "${TARGET_DB}" \
-    "${WORKDIR}/project"
+./target/debug/pglifecycle deploy --apply --allow-drop \
+    --allow-drop-partitions -d "${TARGET_DB}" "${WORKDIR}/project"
 expect_empty_plan "a removed attached partition is dropped"
+expect_not_planned "^-- partitions kept" "a dropped partition is not kept"
 
 # an attached partition whose table the project keeps is detached
 write_parted_add "${two}
@@ -161,14 +168,18 @@ expect_planned "^-- destructive statements: 1 excluded" \
 expect_empty_plan "a partition is detached"
 
 # a partition given by its bounds that the project does not have is
-# dropped
+# kept, and dropped with --allow-drop-partitions
 write_parted_add ""
+expect_planned "^-- partitions kept: 1 " \
+    "a removed partition is kept" --allow-drop
 expect_planned "^-- destructive statements: 1 excluded" \
-    "a partition drop is withheld without --allow-drop"
-./target/debug/pglifecycle deploy --apply --allow-drop -d "${TARGET_DB}" \
-    "${WORKDIR}/project"
+    "a partition drop is withheld without --allow-drop" \
+    --allow-drop-partitions
+./target/debug/pglifecycle deploy --apply --allow-drop \
+    --allow-drop-partitions -d "${TARGET_DB}" "${WORKDIR}/project"
 expect_rows 1 "a removed partition keeps the rows of the other partitions"
 expect_empty_plan "a removed partition is dropped"
+expect_not_planned "^-- partitions kept" "a dropped partition is not kept"
 
 rm "${parted}" "${attached}"
 psql -d "${TARGET_DB}" -q -v ON_ERROR_STOP=1 \

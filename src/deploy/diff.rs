@@ -303,7 +303,26 @@ fn compare(desc: ObjectType) -> Compare {
 }
 
 pub fn diff(project: &Project, assembly: &Assembly) -> Diff {
+    diff_database(project, database_index(assembly))
+}
+
+/// [`diff`], but the database keeps each partition that the project
+/// does not have, for example a dated partition that a job makes at
+/// runtime. The result has the names of these partitions, which the
+/// plan does not drop or detach
+pub fn diff_keeping_partitions(
+    project: &Project,
+    assembly: &Assembly,
+) -> (Diff, Vec<String>) {
     let mut database = database_index(assembly);
+    let kept = without_unlisted_partitions(project, &mut database);
+    (diff_database(project, database), kept)
+}
+
+fn diff_database(
+    project: &Project,
+    mut database: BTreeMap<ObjectKey, Definition>,
+) -> Diff {
     super::alter::operator::align(project, &mut database);
     super::alter::operator_class::align(project, &mut database);
     fold_implied_partitions(project, &mut database);
@@ -696,6 +715,25 @@ fn unfold_partition(
     database.insert(key, Definition::Table(table));
 }
 
+/// Remove from the database each partition, of a table that the
+/// project has, that the project does not have: neither as a
+/// partition of the table nor as a table. The partition goes from its
+/// table and, when the database has it as a table of its own, that
+/// table goes too. Returns the qualified names of these partitions
+fn without_unlisted_partitions(
+    project: &Project,
+    database: &mut BTreeMap<ObjectKey, Definition>,
+) -> Vec<String> {
+    take_unlisted_partitions(project, database, false)
+        .into_iter()
+        .map(|partition| {
+            database
+                .remove(&table_object_key(&partition.schema, &partition.name));
+            super::alter::qualified(&partition.schema, &partition.name)
+        })
+        .collect()
+}
+
 /// Remove from each partitioned table of the database the partitions
 /// that are tables of their own (`attached: true`) and that the project
 /// does not have: neither as a table nor as a partition of the table.
@@ -706,12 +744,25 @@ fn without_dropped_partitions(
     project: &Project,
     database: &mut BTreeMap<ObjectKey, Definition>,
 ) {
+    take_unlisted_partitions(project, database, true);
+}
+
+/// Take from each partitioned table of the database that the project
+/// has the partitions that the project does not have, neither as a
+/// partition of the table nor as a table; with `only_attached`, only
+/// those that are tables of their own (`attached: true`)
+fn take_unlisted_partitions(
+    project: &Project,
+    database: &mut BTreeMap<ObjectKey, Definition>,
+    only_attached: bool,
+) -> Vec<crate::models::TablePartition> {
     let tables: BTreeSet<ObjectKey> = project
         .inventory
         .iter()
         .filter(|item| item.desc == ObjectType::Table)
         .map(|item| ObjectKey::new(item.desc, &item.definition))
         .collect();
+    let mut taken = Vec::new();
     for item in &project.inventory {
         let Definition::Table(repo) = &item.definition else {
             continue;
@@ -720,20 +771,23 @@ fn without_dropped_partitions(
         let Some(Definition::Table(db)) = database.get_mut(&key) else {
             continue;
         };
-        let Some(partitions) = db.partitions.as_mut() else {
+        let Some(partitions) = db.partitions.take() else {
             continue;
         };
-        partitions.retain(|partition| {
-            let listed = repo.partitions.iter().flatten().any(|p| {
-                p.schema == partition.schema && p.name == partition.name
+        let (kept, unlisted): (Vec<_>, Vec<_>) =
+            partitions.into_iter().partition(|partition| {
+                let listed = repo.partitions.iter().flatten().any(|p| {
+                    p.schema == partition.schema && p.name == partition.name
+                });
+                let key = table_object_key(&partition.schema, &partition.name);
+                (only_attached && partition.attached != Some(true))
+                    || listed
+                    || tables.contains(&key)
             });
-            let key = table_object_key(&partition.schema, &partition.name);
-            partition.attached != Some(true) || listed || tables.contains(&key)
-        });
-        if partitions.is_empty() {
-            db.partitions = None;
-        }
+        db.partitions = (!kept.is_empty()).then_some(kept);
+        taken.extend(unlisted);
     }
+    taken
 }
 
 /// Whether a sequence is owned by the same column in the project and
@@ -4397,6 +4451,42 @@ mod tests {
             panic!("expected a table");
         };
         assert_eq!(db.partitions, parent.partitions);
+    }
+
+    /// Without --allow-drop-partitions, a partition that the project
+    /// does not have is kept: the table is not dropped and the parent
+    /// is unchanged, whether the database has the partition as a table
+    /// of its own or by its bounds only. A listed partition stays
+    #[test]
+    fn unlisted_partition_is_kept() {
+        let (parent, child) = pulled_partitions();
+        let mut repo = parent.clone();
+        repo.partitions = None;
+        let project = tables_project(vec![repo]);
+        let mut assembly = Assembly::default();
+        assembly.tables = vec![parent.clone(), child.clone()];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert!(result.removed.is_empty(), "{:?}", result.removed);
+        assert_eq!(kept, ["test.parted_1"]);
+
+        // by its bounds only: no DROP TABLE from the parent's change
+        let mut bounds = parent.clone();
+        bounds.partitions.as_mut().unwrap()[0].attached = None;
+        let mut repo = bounds.clone();
+        repo.partitions = None;
+        let project = tables_project(vec![repo]);
+        assembly.tables = vec![bounds];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert_eq!(kept, ["test.parted_1"]);
+
+        // a listed partition is compared as before
+        let project = tables_project(vec![bounds_only(&parent)]);
+        assembly.tables = vec![parent, child];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert!(kept.is_empty());
     }
 
     /// An attached partition gets each NOT NULL of its parent that it

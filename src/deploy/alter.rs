@@ -401,7 +401,7 @@ fn function_target(function: &Function) -> String {
     format!("{}.{name}", quote_ident(&function.schema))
 }
 
-fn qualified(schema: &str, name: &str) -> String {
+pub(super) fn qualified(schema: &str, name: &str) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(name))
 }
 

@@ -94,7 +94,11 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
     // sequence that the column owns in the database
     let implied = serial::expand(&mut project, &assembly);
     let task = progress::spinner("Diffing project against database");
-    let mut diff = diff::diff(&project, &assembly);
+    let (mut diff, kept_partitions) = if args.allow_drop_partitions {
+        (diff::diff(&project, &assembly), Vec::new())
+    } else {
+        diff::diff_keeping_partitions(&project, &assembly)
+    };
     // --no-privileges keeps the default privileges that a dump has
     if args.no_privileges {
         diff.removed.retain(|key, _| {
@@ -154,6 +158,7 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         database::statements(&project.settings, &assembly);
     plan.included.extend(settings);
     plan.resets = resets;
+    plan.kept_partitions = kept_partitions;
     task.finish();
     report(&diff, &plan, &assembly);
     // a --dump file has no roles, thus only a live database is checked
@@ -408,6 +413,9 @@ struct Plan {
     /// Index drops left out when `--allow-drop-indexes` is not given:
     /// the database keeps these indexes that the project does not have
     kept: Vec<Statement>,
+    /// The partitions that the database has and the project does not,
+    /// which deploy keeps when `--allow-drop-partitions` is not given
+    kept_partitions: Vec<String>,
     /// How many of `included` are destructive (non-zero only with
     /// `--allow-drop`)
     included_destructive: usize,
@@ -1129,6 +1137,7 @@ fn plan(
         included,
         excluded,
         kept,
+        kept_partitions: Vec::new(),
         included_destructive,
         unowned,
         resets: Vec::new(),
@@ -1774,12 +1783,21 @@ fn report(diff: &Diff, plan: &Plan, assembly: &pull::Assembly) {
             statement.sql.trim_end()
         );
     }
+    if !plan.kept_partitions.is_empty() {
+        log::warn!(
+            "The database has {} partition(s) that the project does not; \
+             they were kept. Re-run with --allow-drop and \
+             --allow-drop-partitions to drop them",
+            plan.kept_partitions.len()
+        );
+    }
     log::info!(
         "Plan: {} statement(s) included, {} excluded, {} index drop(s) \
-         kept out",
+         and {} partition(s) kept out",
         plan.included.len(),
         plan.excluded.len(),
-        plan.kept.len()
+        plan.kept.len(),
+        plan.kept_partitions.len()
     );
 }
 
@@ -1884,17 +1902,28 @@ fn render_script(
             }
         }
     }
+    if !plan.kept_partitions.is_empty() {
+        script.push_str(&format!(
+            "-- partitions kept: {} not in the project (re-run with \
+             --allow-drop and --allow-drop-partitions to drop them)\n",
+            plan.kept_partitions.len()
+        ));
+        for name in &plan.kept_partitions {
+            script.push_str(&format!("--   {}\n", one_line(name)));
+        }
+    }
     // withheld statements are changes too, so the database matches only
-    // when there are none; a kept index is a difference that deploy
-    // does not change, so do not say that the database matches
+    // when there are none; a kept index or partition is a difference
+    // that deploy does not change, so do not say that the database
+    // matches
     if plan.included.is_empty() && plan.excluded.is_empty() {
-        if plan.kept.is_empty() {
+        if plan.kept.is_empty() && plan.kept_partitions.is_empty() {
             script
                 .push_str("-- no changes: the database matches the project\n");
         } else {
             script.push_str(
-                "-- no changes: only the kept indexes are different from \
-                 the project\n",
+                "-- no changes: only the kept indexes and partitions are \
+                 different from the project\n",
             );
         }
     }
@@ -3264,6 +3293,7 @@ mod tests {
                     .to_string(),
                 fails_open: false,
             }],
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3290,6 +3320,7 @@ mod tests {
             included: vec![statement()],
             excluded: vec![statement()],
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3320,6 +3351,7 @@ mod tests {
             }],
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: vec![
@@ -3352,6 +3384,7 @@ mod tests {
             included: Vec::new(),
             excluded: vec![statement("VIEW test.v"), statement("VIEW x")],
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3409,6 +3442,7 @@ mod tests {
             included: Vec::new(),
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3445,6 +3479,7 @@ mod tests {
             }],
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3479,6 +3514,7 @@ mod tests {
             }],
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),

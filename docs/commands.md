@@ -181,6 +181,7 @@ table, or with `--dump`, deploy compares the text.
 | `--apply` | Execute the script in one transaction via psql (conflicts with `--dump`) |
 | `--allow-drop` | Include destructive statements in the script |
 | `--allow-drop-indexes` | Drop indexes that the database has and the project does not (kept by default) |
+| `--allow-drop-partitions` | With `--allow-drop`, drop partitions that the database has and the project does not (kept by default) |
 | `-x, --no-privileges` | Do not include GRANT/REVOKE |
 | `-O, --no-owner` | Do not set the owners of objects |
 | `--error-file FILE` | Where to record failures and their DDL (default `pglifecycle-errors.log`) |
@@ -230,9 +231,10 @@ reconciled in place where PostgreSQL can express it:
   ... PARTITION OF`. A new partition with `attached: true` is attached
   with `ATTACH PARTITION` after its table and its indexes, and gets
   the NOT NULL constraints of its parent that its file does not give.
-  A partition that the project does not have is dropped, or detached
-  when the project keeps its table. The drop and the detach are
-  destructive. A change to the bounds of a partition falls back.
+  A partition that the project does not have is kept (see below),
+  or dropped with `--allow-drop-partitions`. A partition whose table
+  the project keeps, but not as a partition, is detached. The drop and
+  the detach are destructive. A change to the bounds of a partition falls back.
   A changed generated expression is set with `ALTER COLUMN ... SET
   EXPRESSION` (PostgreSQL 17 and later); a change between stored and
   virtual, or to or from a plain column, falls back.
@@ -461,6 +463,18 @@ give `--allow-drop-indexes` to drop it. To keep an index for good,
 add it to the project. A table that deploy drops and makes again
 (with `--allow-drop`) loses every index that the project does not
 have.
+
+A partition that the database has and the project does not is also
+**kept** unless `--allow-drop-partitions` is given. Such a partition is
+often made at runtime, such as a dated range partition that a job
+makes and expires, and it holds rows. The rule applies to partitions
+of each strategy, and to partitions of a table that the project has:
+a table that deploy drops takes its partitions with it. The script
+header lists each kept partition, stderr gives their count, and they
+do not stop `--apply`. To drop them, give both `--allow-drop` and
+`--allow-drop-partitions`. A partition that the project gives as a
+table, but not as a partition of its table, is detached, and is not
+kept.
 
 `DROP RULE` is gated although a rule holds no data. A `DO INSTEAD
 NOTHING` rule can block writes, so dropping one can let through changes
