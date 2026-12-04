@@ -245,6 +245,16 @@ pub(crate) fn rebuild(
                 pending.push(entry.dump_id);
                 continue;
             }
+            // an index of a partition that the project does not have,
+            // attached to an index that depends on the source too: the
+            // drop of that index drops it, and that index makes it again
+            if entry.desc == OT::Index
+                && owner.is_some_and(|owner| item(owner).is_none())
+                && attached_index(entry, entries, &by_id)
+                    .is_some_and(|parent| parent.dependencies.contains(&id))
+            {
+                continue;
+            }
             let reason = match entry.desc {
                 // PostgreSQL drops a partition with its table, and the
                 // plan does not make again a partition that is an item
@@ -747,6 +757,25 @@ fn attached<'a>(
         .iter()
         .find(|table| table.dump_id != partition.dump_id)?;
     Some([partition, parent])
+}
+
+/// The index that the index `entry` of a partition is attached to, by
+/// an INDEX ATTACH entry
+fn attached_index<'a>(
+    entry: &libpgdump::Entry,
+    entries: &[libpgdump::Entry],
+    by_id: &HashMap<i32, &'a libpgdump::Entry>,
+) -> Option<&'a libpgdump::Entry> {
+    let attach = entries.iter().find(|attach| {
+        attach.desc == OT::IndexAttach
+            && attach.dependencies.contains(&entry.dump_id)
+    })?;
+    attach
+        .dependencies
+        .iter()
+        .filter(|id| **id != entry.dump_id)
+        .filter_map(|id| by_id.get(id).copied())
+        .find(|parent| parent.desc == OT::Index)
 }
 
 /// True when `entry` is a partition of the table `parent`: PostgreSQL
@@ -1599,6 +1628,46 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A partition that the project does not have (a partition that
+    /// deploy keeps) has an index that calls the function and that is
+    /// attached to an index of its table. The drop of the index of the
+    /// table drops the index of the partition, and the index of the
+    /// table makes it again, thus the partition does not refuse the
+    /// plan
+    #[test]
+    fn an_attached_index_of_a_kept_partition_is_not_refused() {
+        let project = project(vec![
+            item(0, ObjectType::Function, function("integer")),
+            item(3, ObjectType::Table, table("0")),
+        ]);
+        let mut diff = diff(&project);
+        let mut snapshot =
+            libpgdump::new("test", "UTF8", "18.0").expect("new dump");
+        let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
+        let t = entry(&mut snapshot, OT::Table, "t", None, &[]);
+        let i = entry(
+            &mut snapshot,
+            OT::Index,
+            "i",
+            Some("DROP INDEX test.i;\n"),
+            &[t, f],
+        );
+        let p = entry(&mut snapshot, OT::Table, "p", None, &[t]);
+        entry(&mut snapshot, OT::TableAttach, "p", None, &[p, t]);
+        let p_i = entry(
+            &mut snapshot,
+            OT::Index,
+            "p_f_idx",
+            Some("DROP INDEX test.p_f_idx;\n"),
+            &[p, f],
+        );
+        entry(&mut snapshot, OT::IndexAttach, "p_f_idx", None, &[i, p_i]);
+        let (dependents, _) = run(&project, &mut diff, &snapshot);
+        assert!(dependents.refused.is_empty(), "{:?}", dependents.refused);
+        assert_eq!(dependents.labels, vec!["INDEX test.i"]);
+        assert!(!dependents.drops.contains_key(&p_i));
     }
 
     /// An index that calls the function, on a materialized view that
