@@ -247,11 +247,17 @@ pub(crate) fn rebuild(
             }
             // an index of a partition that the project does not have,
             // attached to an index that depends on the source too: the
-            // drop of that index drops it, and that index makes it again
+            // drop of that index drops it, and that index makes it
+            // again. An index with ON ONLY (`recurse: false`) does not
+            // make the index of a partition again
             if entry.desc == OT::Index
                 && owner.is_some_and(|owner| item(owner).is_none())
-                && attached_index(entry, entries, &by_id)
-                    .is_some_and(|parent| parent.dependencies.contains(&id))
+                && attached_index(entry, entries, &by_id).is_some_and(
+                    |parent| {
+                        parent.dependencies.contains(&id)
+                            && recurses(parent, project, &by_id, &item)
+                    },
+                )
             {
                 continue;
             }
@@ -760,7 +766,8 @@ fn attached<'a>(
 }
 
 /// The index that the index `entry` of a partition is attached to, by
-/// an INDEX ATTACH entry
+/// an INDEX ATTACH entry, whose tag is the name of the index of the
+/// partition
 fn attached_index<'a>(
     entry: &libpgdump::Entry,
     entries: &[libpgdump::Entry],
@@ -768,6 +775,8 @@ fn attached_index<'a>(
 ) -> Option<&'a libpgdump::Entry> {
     let attach = entries.iter().find(|attach| {
         attach.desc == OT::IndexAttach
+            && attach.namespace == entry.namespace
+            && attach.tag == entry.tag
             && attach.dependencies.contains(&entry.dump_id)
     })?;
     attach
@@ -776,6 +785,27 @@ fn attached_index<'a>(
         .filter(|id| **id != entry.dump_id)
         .filter_map(|id| by_id.get(id).copied())
         .find(|parent| parent.desc == OT::Index)
+}
+
+/// True when the project table of the index `index` makes it without
+/// ON ONLY (`recurse: false`), thus also on each partition
+fn recurses(
+    index: &libpgdump::Entry,
+    project: &crate::project::Project,
+    by_id: &HashMap<i32, &libpgdump::Entry>,
+    item: &impl Fn(&libpgdump::Entry) -> Option<usize>,
+) -> bool {
+    let Some(id) = relation(index, by_id).and_then(item) else {
+        return false;
+    };
+    project.inventory.iter().any(|table| {
+        table.id == id
+            && matches!(&table.definition, Definition::Table(table)
+            if table.indexes.iter().flatten().any(|i| {
+                index.tag.as_deref() == Some(i.name.as_str())
+                    && i.recurse != Some(false)
+            }))
+    })
 }
 
 /// True when `entry` is a partition of the table `parent`: PostgreSQL
@@ -1668,6 +1698,73 @@ mod tests {
         assert!(dependents.refused.is_empty(), "{:?}", dependents.refused);
         assert_eq!(dependents.labels, vec!["INDEX test.i"]);
         assert!(!dependents.drops.contains_key(&p_i));
+    }
+
+    /// The index of the table has ON ONLY (`recurse: false`), thus it
+    /// does not make again the attached index of a kept partition, and
+    /// the plan refuses the partition. A kept partition with a local
+    /// index, that the index of a subpartition is attached to, is
+    /// refused too
+    #[test]
+    fn an_index_that_is_not_made_again_is_refused() {
+        let mut only = table("0");
+        only["indexes"][0]["recurse"] = serde_json::json!(false);
+        let project = project(vec![
+            item(0, ObjectType::Function, function("integer")),
+            item(3, ObjectType::Table, only),
+        ]);
+        let mut diff = diff(&project);
+        let mut snapshot =
+            libpgdump::new("test", "UTF8", "18.0").expect("new dump");
+        let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
+        let t = entry(&mut snapshot, OT::Table, "t", None, &[]);
+        let i = entry(
+            &mut snapshot,
+            OT::Index,
+            "i",
+            Some("DROP INDEX test.i;\n"),
+            &[t, f],
+        );
+        let p = entry(&mut snapshot, OT::Table, "p", None, &[t]);
+        entry(&mut snapshot, OT::TableAttach, "p", None, &[p, t]);
+        let p_i = entry(
+            &mut snapshot,
+            OT::Index,
+            "p_f_idx",
+            Some("DROP INDEX test.p_f_idx;\n"),
+            &[p, f],
+        );
+        entry(&mut snapshot, OT::IndexAttach, "p_f_idx", None, &[i, p_i]);
+        let m = entry(&mut snapshot, OT::Table, "m", None, &[t]);
+        entry(&mut snapshot, OT::TableAttach, "m", None, &[m, t]);
+        let m_i = entry(
+            &mut snapshot,
+            OT::Index,
+            "m_i",
+            Some("DROP INDEX test.m_i;\n"),
+            &[m, f],
+        );
+        let l = entry(&mut snapshot, OT::Table, "l", None, &[m]);
+        entry(&mut snapshot, OT::TableAttach, "l", None, &[l, m]);
+        let l_i = entry(
+            &mut snapshot,
+            OT::Index,
+            "l_i",
+            Some("DROP INDEX test.l_i;\n"),
+            &[l, f],
+        );
+        entry(&mut snapshot, OT::IndexAttach, "l_i", None, &[m_i, l_i]);
+        let (dependents, _) = run(&project, &mut diff, &snapshot);
+        for name in ["TABLE test.p:", "TABLE test.m:"] {
+            assert!(
+                dependents
+                    .refused
+                    .iter()
+                    .any(|reason| reason.contains(name)),
+                "{name} is not refused: {:?}",
+                dependents.refused
+            );
+        }
     }
 
     /// An index that calls the function, on a materialized view that

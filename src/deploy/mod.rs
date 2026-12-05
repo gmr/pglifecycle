@@ -158,8 +158,13 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         database::statements(&project.settings, &assembly);
     plan.included.extend(settings);
     plan.resets = resets;
-    plan.kept_partitions =
-        undropped_partitions(&project, &resolutions, kept_partitions, args);
+    plan.kept_partitions = undropped_partitions(
+        &project,
+        &diff,
+        &resolutions,
+        kept_partitions,
+        args,
+    );
     task.finish();
     report(&diff, &plan, &assembly);
     // a --dump file has no roles, thus only a live database is checked
@@ -326,11 +331,13 @@ fn resolutions(
 }
 
 /// The names of the kept partitions that the plan does not drop. With
-/// `--allow-drop`, the plan drops each table that it makes again, and
-/// PostgreSQL drops the partitions that the database has in the table
-/// with it: also the partitions that deploy keeps
+/// `--allow-drop`, the plan drops each table that it makes again or
+/// that only the database has, and PostgreSQL drops the partitions
+/// that the database has in the table with it: also the partitions
+/// that deploy keeps
 fn undropped_partitions(
     project: &project::Project,
+    diff: &Diff,
     resolutions: &BTreeMap<usize, Resolution>,
     kept: Vec<(Vec<ObjectKey>, String)>,
     args: &cli::Deploy,
@@ -339,11 +346,17 @@ fn undropped_partitions(
         .inventory
         .iter()
         .filter(|item| {
-            args.allow_drop
-                && matches!(item.definition, Definition::Table(_))
+            matches!(item.definition, Definition::Table(_))
                 && resolutions.get(&item.id).is_some_and(Resolution::replaces)
         })
         .map(|item| ObjectKey::new(item.desc, &item.definition))
+        .chain(
+            diff.removed
+                .keys()
+                .filter(|key| key.desc == constants::ObjectType::Table)
+                .cloned(),
+        )
+        .filter(|_| args.allow_drop)
         .collect();
     kept.into_iter()
         .filter(|(tables, _)| !tables.iter().any(|t| dropped.contains(t)))
@@ -5029,8 +5042,10 @@ mod tests {
     /// drops and makes again is not kept: PostgreSQL drops it with the
     /// table, also through a partition that the database has. A table
     /// that only the project has as a partition of the dropped table
-    /// is not dropped with it, thus its partitions stay kept. Without
-    /// --allow-drop, the drop is withheld and the partition is kept
+    /// is not dropped with it, thus its partitions stay kept. A table
+    /// that only the database has is dropped, with its partitions.
+    /// Without --allow-drop, the drops are withheld and the partitions
+    /// are kept
     #[test]
     fn partition_of_a_dropped_table_is_not_kept() {
         let table = |value: serde_json::Value| Item {
@@ -5071,7 +5086,22 @@ mod tests {
         let kept = vec![
             (vec![key("a_1"), key("a")], String::from("test.a_1x")),
             (vec![key("b")], String::from("test.b_x")),
+            (vec![key("c"), key("z")], String::from("test.c_x")),
         ];
+        // z is a table that only the database has, thus the plan drops
+        // it, and c with it
+        let z: crate::models::Table = serde_json::from_value(
+            serde_json::json!({"name": "z", "schema": "test", "owner": "o"}),
+        )
+        .unwrap();
+        let diff = Diff {
+            items: BTreeMap::new(),
+            changed: BTreeMap::new(),
+            removed: BTreeMap::from([(key("z"), Definition::Table(z))]),
+            owned: BTreeSet::new(),
+            owner_changed: BTreeSet::new(),
+            gated: BTreeSet::new(),
+        };
         let resolutions = BTreeMap::from([(0, Resolution::Replace)]);
         let args = |argv: &[&str]| match cli::Cli::parse_from(argv).action {
             cli::Action::Deploy(deploy) => deploy,
@@ -5079,13 +5109,25 @@ mod tests {
         };
         let allow = args(&["pglifecycle", "deploy", "--allow-drop", "p"]);
         assert_eq!(
-            undropped_partitions(&project, &resolutions, kept.clone(), &allow),
+            undropped_partitions(
+                &project,
+                &diff,
+                &resolutions,
+                kept.clone(),
+                &allow
+            ),
             ["test.b_x"]
         );
         let withheld = args(&["pglifecycle", "deploy", "p"]);
         assert_eq!(
-            undropped_partitions(&project, &resolutions, kept, &withheld),
-            ["test.a_1x", "test.b_x"]
+            undropped_partitions(
+                &project,
+                &diff,
+                &resolutions,
+                kept,
+                &withheld
+            ),
+            ["test.a_1x", "test.b_x", "test.c_x"]
         );
     }
 }
