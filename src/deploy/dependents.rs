@@ -269,6 +269,10 @@ pub(crate) fn rebuild(
                         )
                     })
             {
+                // the plan drops a removed partition with its index
+                if is_removed(owner) {
+                    continue;
+                }
                 // no project table keeps the CLUSTER ON or the replica
                 // identity of a kept partition, thus all statements
                 // after the CREATE are lost
@@ -1986,16 +1990,44 @@ mod tests {
             "ALTER TABLE test.p CLUSTER ON p_f_idx;\n",
             "ALTER TABLE ONLY test.p REPLICA IDENTITY USING INDEX p_f_idx;\n",
         ] {
-            more_statements_refused(statement);
+            assert!(
+                more_statements(statement, false).iter().any(|reason| {
+                    reason.starts_with(
+                        "TABLE test.p: INDEX test.p_f_idx has statements",
+                    )
+                }),
+                "{statement}"
+            );
         }
     }
 
-    fn more_statements_refused(statement: &str) {
+    /// The project removes the partition, thus the plan drops it with
+    /// its index and does not refuse it
+    #[test]
+    fn an_attached_index_of_a_removed_partition_is_not_refused() {
+        let refused =
+            more_statements("ALTER TABLE test.p CLUSTER ON p_f_idx;\n", true);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    fn more_statements(statement: &str, removed: bool) -> Vec<String> {
         let project = project(vec![
             item(0, ObjectType::Function, function("integer")),
             item(3, ObjectType::Table, table("0")),
         ]);
         let mut diff = diff(&project);
+        if removed {
+            let mut p = table("0");
+            p["name"] = serde_json::json!("p");
+            let p: crate::models::Table = serde_json::from_value(p).unwrap();
+            diff.removed.insert(
+                ObjectKey::new(
+                    ObjectType::Table,
+                    &Definition::Table(p.clone()),
+                ),
+                Definition::Table(p),
+            );
+        }
         let mut snapshot =
             libpgdump::new("test", "UTF8", "18.0").expect("new dump");
         let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
@@ -2022,15 +2054,7 @@ mod tests {
         );
         entry(&mut snapshot, OT::IndexAttach, "p_f_idx", None, &[i, p_i]);
         let (dependents, _) = run(&project, &mut diff, &snapshot);
-        assert!(
-            dependents.refused.iter().any(|reason| reason.starts_with(
-                "TABLE test.p: INDEX \
-                                                  test.p_f_idx has \
-                                                  statements"
-            )),
-            "{:?}",
-            dependents.refused
-        );
+        dependents.refused
     }
 
     /// The index of the table has ON ONLY (`recurse: false`), thus it
