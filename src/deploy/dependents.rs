@@ -251,7 +251,8 @@ pub(crate) fn rebuild(
             // again. An index with ON ONLY (`recurse: false`) does not
             // make the index of a partition again. The index that it
             // makes is new, thus a statement after the CREATE of the
-            // old index (SET STATISTICS) is lost, and the plan refuses it.
+            // old index (SET STATISTICS, CLUSTER ON, REPLICA IDENTITY)
+            // is lost, and the plan refuses it.
             // The new index has the storage parameters and the
             // tablespace of the project index, thus the plan refuses an
             // index with other storage parameters or another tablespace
@@ -268,7 +269,12 @@ pub(crate) fn rebuild(
                         )
                     })
             {
-                let reason = if more_statements(entry, true) {
+                // no project table keeps the CLUSTER ON or the replica
+                // identity of a kept partition, thus all statements
+                // after the CREATE are lost
+                let reason = if entry.defn.as_deref().is_some_and(|defn| {
+                    crate::ddl::split_statements(defn).len() > 1
+                }) {
                     Some(more_statements_reason(&entry_label(entry)))
                 } else if other_storage(entry, index) {
                     Some(format!(
@@ -1970,11 +1976,21 @@ mod tests {
         assert!(!dependents.drops.contains_key(&l_i));
     }
 
-    /// The attached index of a kept partition has SET STATISTICS. The
-    /// index of the table makes a new index, without it, thus the plan
-    /// refuses the partition
+    /// The attached index of a kept partition has SET STATISTICS, CLUSTER
+    /// ON or REPLICA IDENTITY. The index of the table makes a new index,
+    /// without it, thus the plan refuses the partition
     #[test]
     fn an_attached_index_with_more_statements_is_refused() {
+        for statement in [
+            "ALTER INDEX test.p_f_idx ALTER COLUMN 1 SET STATISTICS 500;\n",
+            "ALTER TABLE test.p CLUSTER ON p_f_idx;\n",
+            "ALTER TABLE ONLY test.p REPLICA IDENTITY USING INDEX p_f_idx;\n",
+        ] {
+            more_statements_refused(statement);
+        }
+    }
+
+    fn more_statements_refused(statement: &str) {
         let project = project(vec![
             item(0, ObjectType::Function, function("integer")),
             item(3, ObjectType::Table, table("0")),
@@ -1997,8 +2013,10 @@ mod tests {
             &mut snapshot,
             OT::Index,
             "p_f_idx",
-            "CREATE INDEX p_f_idx ON test.p USING btree (test.f(id));\n\n\
-             ALTER INDEX test.p_f_idx ALTER COLUMN 1 SET STATISTICS 500;\n",
+            &format!(
+                "CREATE INDEX p_f_idx ON test.p USING btree \
+                 (test.f(id));\n\n{statement}"
+            ),
             Some("DROP INDEX test.p_f_idx;\n"),
             &[p, f],
         );
