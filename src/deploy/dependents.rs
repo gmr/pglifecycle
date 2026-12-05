@@ -209,6 +209,7 @@ pub(crate) fn rebuild(
                     | OT::SequenceOwnedBy
                     | OT::SequenceSet
                     | OT::StatisticsData
+                    | OT::ExtendedStatisticsData
             ) {
                 continue;
             }
