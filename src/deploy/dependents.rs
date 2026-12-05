@@ -252,9 +252,11 @@ pub(crate) fn rebuild(
             // make the index of a partition again. The index that it
             // makes is new, thus a statement after the CREATE of the
             // old index (SET STATISTICS) is lost, and the plan refuses it.
-            // The new index has the storage parameters of the project
-            // index, thus the plan refuses an index with other storage
-            // parameters too
+            // The new index has the storage parameters and the
+            // tablespace of the project index, thus the plan refuses an
+            // index with other storage parameters or another tablespace
+            // too. The comment of the old index (a separate entry) is
+            // lost, thus the plan refuses an index with a comment too
             if entry.desc == OT::Index
                 && let Some(owner) =
                     owner.filter(|owner| item(owner).is_none())
@@ -268,12 +270,21 @@ pub(crate) fn rebuild(
             {
                 let reason = if more_statements(entry, true) {
                     Some(more_statements_reason(&entry_label(entry)))
-                } else if other_storage_parameters(entry, index) {
+                } else if other_storage(entry, index) {
                     Some(format!(
-                        "{} has other storage parameters than the index {} \
-                         that makes it again, and deploy would lose them",
+                        "{} has other storage parameters or another \
+                         tablespace than the index {} that makes it again, \
+                         and deploy would lose them",
                         entry_label(entry),
                         index.name
+                    ))
+                } else if entries.iter().any(|comment| {
+                    comment.desc == OT::Comment
+                        && comment.dependencies.contains(&entry.dump_id)
+                }) {
+                    Some(format!(
+                        "{} has a comment, and deploy would lose it",
+                        entry_label(entry)
                     ))
                 } else {
                     None
@@ -846,10 +857,12 @@ fn recursing_index<'a, 'p>(
         })
 }
 
-/// True when the CREATE INDEX of the index `entry` of a partition has
-/// other storage parameters than the project index `index`, which makes
-/// it again. An index that does not parse has other storage parameters
-fn other_storage_parameters(
+/// True when the index `entry` of a partition has other storage
+/// parameters or another tablespace than the project index `index`,
+/// which makes it again. pg_dump keeps the tablespace of an index in
+/// the archive entry, not in the CREATE INDEX. An index that does not
+/// parse has other storage parameters
+fn other_storage(
     entry: &libpgdump::Entry,
     index: &crate::models::Index,
 ) -> bool {
@@ -857,19 +870,28 @@ fn other_storage_parameters(
         return false;
     };
     let statements = crate::ddl::split_statements(defn);
-    let parameters = statements.first().and_then(|create| {
+    let storage = statements.first().and_then(|create| {
         crate::ddl::Parser::new()
             .and_then(|mut parser| parser.parse(create))
             .ok()?
             .into_iter()
             .find_map(|statement| match statement {
-                crate::ddl::Statement::CreateIndex { index, .. } => {
-                    Some(index.canonical().storage_parameters)
+                crate::ddl::Statement::CreateIndex { index: old, .. } => {
+                    let tablespace = entry
+                        .tablespace
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .or_else(|| old.tablespace.clone());
+                    Some((old.canonical().storage_parameters, tablespace))
                 }
                 _ => None,
             })
     });
-    parameters != Some(index.canonical().storage_parameters)
+    storage
+        != Some((
+            index.canonical().storage_parameters,
+            index.tablespace.clone(),
+        ))
 }
 
 /// True when `entry` is a partition of the table `parent`: PostgreSQL
@@ -1803,8 +1825,97 @@ mod tests {
             dependents.refused,
             vec![
                 "TABLE test.p: INDEX test.p_f_idx has other storage \
-                 parameters than the index i that makes it again, and \
-                 deploy would lose them"
+                 parameters or another tablespace than the index i that \
+                 makes it again, and deploy would lose them"
+            ]
+        );
+    }
+
+    /// The attached index of a kept partition is in a tablespace that
+    /// the index of the table does not have. The index of the table
+    /// makes a new index in its own tablespace, thus the plan refuses
+    /// the partition
+    #[test]
+    fn an_attached_index_in_another_tablespace_is_refused() {
+        let project = project(vec![
+            item(0, ObjectType::Function, function("integer")),
+            item(3, ObjectType::Table, table("0")),
+        ]);
+        let mut diff = diff(&project);
+        let mut snapshot =
+            libpgdump::new("test", "UTF8", "18.0").expect("new dump");
+        let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
+        let t = entry(&mut snapshot, OT::Table, "t", None, &[]);
+        let i = entry(
+            &mut snapshot,
+            OT::Index,
+            "i",
+            Some("DROP INDEX test.i;\n"),
+            &[t, f],
+        );
+        let p = entry(&mut snapshot, OT::Table, "p", None, &[t]);
+        entry(&mut snapshot, OT::TableAttach, "p", None, &[p, t]);
+        let p_i = entry_with(
+            &mut snapshot,
+            OT::Index,
+            "p_f_idx",
+            "CREATE INDEX p_f_idx ON test.p USING btree (test.f(id));\n",
+            Some("DROP INDEX test.p_f_idx;\n"),
+            &[p, f],
+        );
+        snapshot.get_entry_mut(p_i).expect("index").tablespace =
+            Some("archive".into());
+        entry(&mut snapshot, OT::IndexAttach, "p_f_idx", None, &[i, p_i]);
+        let (dependents, _) = run(&project, &mut diff, &snapshot);
+        assert_eq!(
+            dependents.refused,
+            vec![
+                "TABLE test.p: INDEX test.p_f_idx has other storage \
+                 parameters or another tablespace than the index i that \
+                 makes it again, and deploy would lose them"
+            ]
+        );
+    }
+
+    /// The attached index of a kept partition has a comment, in an
+    /// entry of its own. The index of the table makes a new index
+    /// without it, thus the plan refuses the partition
+    #[test]
+    fn an_attached_index_with_a_comment_is_refused() {
+        let project = project(vec![
+            item(0, ObjectType::Function, function("integer")),
+            item(3, ObjectType::Table, table("0")),
+        ]);
+        let mut diff = diff(&project);
+        let mut snapshot =
+            libpgdump::new("test", "UTF8", "18.0").expect("new dump");
+        let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
+        let t = entry(&mut snapshot, OT::Table, "t", None, &[]);
+        let i = entry(
+            &mut snapshot,
+            OT::Index,
+            "i",
+            Some("DROP INDEX test.i;\n"),
+            &[t, f],
+        );
+        let p = entry(&mut snapshot, OT::Table, "p", None, &[t]);
+        entry(&mut snapshot, OT::TableAttach, "p", None, &[p, t]);
+        let p_i = entry_with(
+            &mut snapshot,
+            OT::Index,
+            "p_f_idx",
+            "CREATE INDEX p_f_idx ON test.p USING btree (test.f(id));\n",
+            Some("DROP INDEX test.p_f_idx;\n"),
+            &[p, f],
+        );
+        entry(&mut snapshot, OT::IndexAttach, "p_f_idx", None, &[i, p_i]);
+        entry(&mut snapshot, OT::Comment, "INDEX p_f_idx", None, &[p_i]);
+        let (dependents, _) = run(&project, &mut diff, &snapshot);
+        assert_eq!(
+            dependents.refused,
+            vec![
+                "TABLE test.p: INDEX test.p_f_idx has a comment, and \
+                 deploy would lose it"
             ]
         );
     }
