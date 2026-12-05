@@ -251,25 +251,39 @@ pub(crate) fn rebuild(
             // again. An index with ON ONLY (`recurse: false`) does not
             // make the index of a partition again. The index that it
             // makes is new, thus a statement after the CREATE of the
-            // old index (SET STATISTICS) is lost, and the plan refuses it
+            // old index (SET STATISTICS) is lost, and the plan refuses it.
+            // The new index has the storage parameters of the project
+            // index, thus the plan refuses an index with other storage
+            // parameters too
             if entry.desc == OT::Index
                 && let Some(owner) =
                     owner.filter(|owner| item(owner).is_none())
-                && attached_index(entry, entries, &by_id).is_some_and(
-                    |parent| {
-                        parent.dependencies.contains(&id)
-                            && recurses(
-                                parent, project, entries, &by_id, &item,
-                            )
-                    },
-                )
+                && let Some(index) = attached_index(entry, entries, &by_id)
+                    .filter(|parent| parent.dependencies.contains(&id))
+                    .and_then(|parent| {
+                        recursing_index(
+                            parent, project, entries, &by_id, &item,
+                        )
+                    })
             {
-                if more_statements(entry, true) && seen.insert(entry.dump_id) {
-                    dependents.refused.push(format!(
-                        "{}: {}",
-                        entry_label(owner),
-                        more_statements_reason(&entry_label(entry))
-                    ));
+                let reason = if more_statements(entry, true) {
+                    Some(more_statements_reason(&entry_label(entry)))
+                } else if other_storage_parameters(entry, index) {
+                    Some(format!(
+                        "{} has other storage parameters than the index {} \
+                         that makes it again, and deploy would lose them",
+                        entry_label(entry),
+                        index.name
+                    ))
+                } else {
+                    None
+                };
+                if let Some(reason) = reason
+                    && seen.insert(entry.dump_id)
+                {
+                    dependents
+                        .refused
+                        .push(format!("{}: {reason}", entry_label(owner)));
                 }
                 continue;
             }
@@ -799,35 +813,63 @@ fn attached_index<'a>(
         .find(|parent| parent.desc == OT::Index)
 }
 
-/// True when the project table of the index `index` makes it without
-/// ON ONLY (`recurse: false`), thus also on each partition. The index
-/// of a partition that the project does not have is made again by the
-/// index that it is attached to, thus the walk follows the attachments
-/// up to an index of a project table
-fn recurses<'a>(
+/// The project index of the index `index` when its project table makes
+/// it without ON ONLY (`recurse: false`), thus also on each partition.
+/// The index of a partition that the project does not have is made
+/// again by the index that it is attached to, thus the walk follows the
+/// attachments up to an index of a project table
+fn recursing_index<'a, 'p>(
     mut index: &'a libpgdump::Entry,
-    project: &crate::project::Project,
+    project: &'p crate::project::Project,
     entries: &[libpgdump::Entry],
     by_id: &HashMap<i32, &'a libpgdump::Entry>,
     item: &impl Fn(&libpgdump::Entry) -> Option<usize>,
-) -> bool {
+) -> Option<&'p crate::models::Index> {
     let id = loop {
         if let Some(id) = relation(index, by_id).and_then(item) {
             break id;
         }
-        let Some(parent) = attached_index(index, entries, by_id) else {
-            return false;
-        };
-        index = parent;
+        index = attached_index(index, entries, by_id)?;
     };
-    project.inventory.iter().any(|table| {
-        table.id == id
-            && matches!(&table.definition, Definition::Table(table)
-            if table.indexes.iter().flatten().any(|i| {
-                index.tag.as_deref() == Some(i.name.as_str())
-                    && i.recurse != Some(false)
-            }))
-    })
+    project
+        .inventory
+        .iter()
+        .filter(|table| table.id == id)
+        .find_map(|table| match &table.definition {
+            Definition::Table(table) => {
+                table.indexes.iter().flatten().find(|i| {
+                    index.tag.as_deref() == Some(i.name.as_str())
+                        && i.recurse != Some(false)
+                })
+            }
+            _ => None,
+        })
+}
+
+/// True when the CREATE INDEX of the index `entry` of a partition has
+/// other storage parameters than the project index `index`, which makes
+/// it again. An index that does not parse has other storage parameters
+fn other_storage_parameters(
+    entry: &libpgdump::Entry,
+    index: &crate::models::Index,
+) -> bool {
+    let Some(defn) = entry.defn.as_deref() else {
+        return false;
+    };
+    let statements = crate::ddl::split_statements(defn);
+    let parameters = statements.first().and_then(|create| {
+        crate::ddl::Parser::new()
+            .and_then(|mut parser| parser.parse(create))
+            .ok()?
+            .into_iter()
+            .find_map(|statement| match statement {
+                crate::ddl::Statement::CreateIndex { index, .. } => {
+                    Some(index.canonical().storage_parameters)
+                }
+                _ => None,
+            })
+    });
+    parameters != Some(index.canonical().storage_parameters)
 }
 
 /// True when `entry` is a partition of the table `parent`: PostgreSQL
@@ -1708,10 +1750,11 @@ mod tests {
         );
         let p = entry(&mut snapshot, OT::Table, "p", None, &[t]);
         entry(&mut snapshot, OT::TableAttach, "p", None, &[p, t]);
-        let p_i = entry(
+        let p_i = entry_with(
             &mut snapshot,
             OT::Index,
             "p_f_idx",
+            "CREATE INDEX p_f_idx ON test.p USING btree (test.f(id));\n",
             Some("DROP INDEX test.p_f_idx;\n"),
             &[p, f],
         );
@@ -1720,6 +1763,50 @@ mod tests {
         assert!(dependents.refused.is_empty(), "{:?}", dependents.refused);
         assert_eq!(dependents.labels, vec!["INDEX test.i"]);
         assert!(!dependents.drops.contains_key(&p_i));
+    }
+
+    /// The attached index of a kept partition has a fillfactor that the
+    /// index of the table does not have. The index of the table makes a
+    /// new index without it, thus the plan refuses the partition
+    #[test]
+    fn an_attached_index_with_other_storage_parameters_is_refused() {
+        let project = project(vec![
+            item(0, ObjectType::Function, function("integer")),
+            item(3, ObjectType::Table, table("0")),
+        ]);
+        let mut diff = diff(&project);
+        let mut snapshot =
+            libpgdump::new("test", "UTF8", "18.0").expect("new dump");
+        let f = entry(&mut snapshot, OT::Function, "f(integer)", None, &[]);
+        let t = entry(&mut snapshot, OT::Table, "t", None, &[]);
+        let i = entry(
+            &mut snapshot,
+            OT::Index,
+            "i",
+            Some("DROP INDEX test.i;\n"),
+            &[t, f],
+        );
+        let p = entry(&mut snapshot, OT::Table, "p", None, &[t]);
+        entry(&mut snapshot, OT::TableAttach, "p", None, &[p, t]);
+        let p_i = entry_with(
+            &mut snapshot,
+            OT::Index,
+            "p_f_idx",
+            "CREATE INDEX p_f_idx ON test.p USING btree (test.f(id)) \
+             WITH (fillfactor='50');\n",
+            Some("DROP INDEX test.p_f_idx;\n"),
+            &[p, f],
+        );
+        entry(&mut snapshot, OT::IndexAttach, "p_f_idx", None, &[i, p_i]);
+        let (dependents, _) = run(&project, &mut diff, &snapshot);
+        assert_eq!(
+            dependents.refused,
+            vec![
+                "TABLE test.p: INDEX test.p_f_idx has other storage \
+                 parameters than the index i that makes it again, and \
+                 deploy would lose them"
+            ]
+        );
     }
 
     /// The kept partitions m and l are a chain below the table, and
@@ -1745,20 +1832,22 @@ mod tests {
         );
         let m = entry(&mut snapshot, OT::Table, "m", None, &[t]);
         entry(&mut snapshot, OT::TableAttach, "m", None, &[m, t]);
-        let m_i = entry(
+        let m_i = entry_with(
             &mut snapshot,
             OT::Index,
             "m_i",
+            "CREATE INDEX m_i ON test.m USING btree (test.f(id));\n",
             Some("DROP INDEX test.m_i;\n"),
             &[m, f],
         );
         entry(&mut snapshot, OT::IndexAttach, "m_i", None, &[i, m_i]);
         let l = entry(&mut snapshot, OT::Table, "l", None, &[m]);
         entry(&mut snapshot, OT::TableAttach, "l", None, &[l, m]);
-        let l_i = entry(
+        let l_i = entry_with(
             &mut snapshot,
             OT::Index,
             "l_i",
+            "CREATE INDEX l_i ON test.l USING btree (test.f(id));\n",
             Some("DROP INDEX test.l_i;\n"),
             &[l, f],
         );
