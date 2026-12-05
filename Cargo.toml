@@ -15,7 +15,7 @@ include_dir = "0.7.4"
 indicatif = "0.18.4"
 indicatif-log-bridge = "0.2.3"
 jsonschema = { version = "0.64.1", default-features = false }
-libpgdump = "2.3.1"
+libpgdump = "3.0.0"
 libpgfmt = "1.5.5"
 log = "0.4"
 rpassword = "7"
@@ -28,7 +28,7 @@ tree-sitter = "0.27"
 tree-sitter-postgres = "19.0.0"
 
 [dev-dependencies]
-libpgdump = "2.3.1"
+libpgdump = "3.0.0"
 
 [profile.release]
 lto = true
