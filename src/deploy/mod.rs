@@ -94,7 +94,11 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
     // sequence that the column owns in the database
     let implied = serial::expand(&mut project, &assembly);
     let task = progress::spinner("Diffing project against database");
-    let mut diff = diff::diff(&project, &assembly);
+    let (mut diff, kept_partitions) = if args.allow_drop_partitions {
+        (diff::diff(&project, &assembly), Vec::new())
+    } else {
+        diff::diff_keeping_partitions(&project, &assembly)
+    };
     // --no-privileges keeps the default privileges that a dump has
     if args.no_privileges {
         diff.removed.retain(|key, _| {
@@ -154,6 +158,13 @@ pub fn deploy(args: &cli::Deploy) -> Result<(), String> {
         database::statements(&project.settings, &assembly);
     plan.included.extend(settings);
     plan.resets = resets;
+    plan.kept_partitions = undropped_partitions(
+        &project,
+        &diff,
+        &resolutions,
+        kept_partitions,
+        args,
+    );
     task.finish();
     report(&diff, &plan, &assembly);
     // a --dump file has no roles, thus only a live database is checked
@@ -319,6 +330,40 @@ fn resolutions(
     resolutions
 }
 
+/// The names of the kept partitions that the plan does not drop. With
+/// `--allow-drop`, the plan drops each table that it makes again or
+/// that only the database has, and PostgreSQL drops the partitions
+/// that the database has in the table with it: also the partitions
+/// that deploy keeps
+fn undropped_partitions(
+    project: &project::Project,
+    diff: &Diff,
+    resolutions: &BTreeMap<usize, Resolution>,
+    kept: Vec<(Vec<ObjectKey>, String)>,
+    args: &cli::Deploy,
+) -> Vec<String> {
+    let dropped: BTreeSet<ObjectKey> = project
+        .inventory
+        .iter()
+        .filter(|item| {
+            matches!(item.definition, Definition::Table(_))
+                && resolutions.get(&item.id).is_some_and(Resolution::replaces)
+        })
+        .map(|item| ObjectKey::new(item.desc, &item.definition))
+        .chain(
+            diff.removed
+                .keys()
+                .filter(|key| key.desc == constants::ObjectType::Table)
+                .cloned(),
+        )
+        .filter(|_| args.allow_drop)
+        .collect();
+    kept.into_iter()
+        .filter(|(tables, _)| !tables.iter().any(|t| dropped.contains(t)))
+        .map(|(_, name)| name)
+        .collect()
+}
+
 /// Add to the in-place statements of a changed parent table the DROP
 /// NOT NULL statements of each inheritance child that the database has
 /// (see [`alter::no_inherit_children`])
@@ -408,6 +453,9 @@ struct Plan {
     /// Index drops left out when `--allow-drop-indexes` is not given:
     /// the database keeps these indexes that the project does not have
     kept: Vec<Statement>,
+    /// The partitions that the database has and the project does not,
+    /// which deploy keeps when `--allow-drop-partitions` is not given
+    kept_partitions: Vec<String>,
     /// How many of `included` are destructive (non-zero only with
     /// `--allow-drop`)
     included_destructive: usize,
@@ -1129,6 +1177,7 @@ fn plan(
         included,
         excluded,
         kept,
+        kept_partitions: Vec::new(),
         included_destructive,
         unowned,
         resets: Vec::new(),
@@ -1774,12 +1823,21 @@ fn report(diff: &Diff, plan: &Plan, assembly: &pull::Assembly) {
             statement.sql.trim_end()
         );
     }
+    if !plan.kept_partitions.is_empty() {
+        log::warn!(
+            "The database has {} partition(s) that the project does not; \
+             they were kept. Re-run with --allow-drop and \
+             --allow-drop-partitions to drop them",
+            plan.kept_partitions.len()
+        );
+    }
     log::info!(
         "Plan: {} statement(s) included, {} excluded, {} index drop(s) \
-         kept out",
+         and {} partition(s) kept out",
         plan.included.len(),
         plan.excluded.len(),
-        plan.kept.len()
+        plan.kept.len(),
+        plan.kept_partitions.len()
     );
 }
 
@@ -1884,17 +1942,28 @@ fn render_script(
             }
         }
     }
+    if !plan.kept_partitions.is_empty() {
+        script.push_str(&format!(
+            "-- partitions kept: {} not in the project (re-run with \
+             --allow-drop and --allow-drop-partitions to drop them)\n",
+            plan.kept_partitions.len()
+        ));
+        for name in &plan.kept_partitions {
+            script.push_str(&format!("--   {}\n", one_line(name)));
+        }
+    }
     // withheld statements are changes too, so the database matches only
-    // when there are none; a kept index is a difference that deploy
-    // does not change, so do not say that the database matches
+    // when there are none; a kept index or partition is a difference
+    // that deploy does not change, so do not say that the database
+    // matches
     if plan.included.is_empty() && plan.excluded.is_empty() {
-        if plan.kept.is_empty() {
+        if plan.kept.is_empty() && plan.kept_partitions.is_empty() {
             script
                 .push_str("-- no changes: the database matches the project\n");
         } else {
             script.push_str(
-                "-- no changes: only the kept indexes are different from \
-                 the project\n",
+                "-- no changes: only the kept indexes and partitions are \
+                 different from the project\n",
             );
         }
     }
@@ -3264,6 +3333,7 @@ mod tests {
                     .to_string(),
                 fails_open: false,
             }],
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3290,6 +3360,7 @@ mod tests {
             included: vec![statement()],
             excluded: vec![statement()],
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3320,6 +3391,7 @@ mod tests {
             }],
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: vec![
@@ -3352,6 +3424,7 @@ mod tests {
             included: Vec::new(),
             excluded: vec![statement("VIEW test.v"), statement("VIEW x")],
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3409,6 +3482,7 @@ mod tests {
             included: Vec::new(),
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3445,6 +3519,7 @@ mod tests {
             }],
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -3479,6 +3554,7 @@ mod tests {
             }],
             excluded: Vec::new(),
             kept: Vec::new(),
+            kept_partitions: Vec::new(),
             included_destructive: 0,
             unowned: Vec::new(),
             resets: Vec::new(),
@@ -4959,6 +5035,99 @@ mod tests {
         assert_eq!(
             drop_sql(&key, Some(&definition)),
             "DROP USER MAPPING IF EXISTS FOR PUBLIC SERVER srv;\n"
+        );
+    }
+
+    /// With --allow-drop, a kept partition of a table that the plan
+    /// drops and makes again is not kept: PostgreSQL drops it with the
+    /// table, also through a partition that the database has. A table
+    /// that only the project has as a partition of the dropped table
+    /// is not dropped with it, thus its partitions stay kept. A table
+    /// that only the database has is dropped, with its partitions.
+    /// Without --allow-drop, the drops are withheld and the partitions
+    /// are kept
+    #[test]
+    fn partition_of_a_dropped_table_is_not_kept() {
+        let table = |value: serde_json::Value| Item {
+            id: value["id"].as_u64().unwrap() as usize,
+            desc: constants::ObjectType::Table,
+            definition: Definition::Table(
+                serde_json::from_value(value["table"].clone()).unwrap(),
+            ),
+            dependencies: BTreeSet::new(),
+        };
+        let project = project::Project {
+            name: "parts".into(),
+            superuser: "postgres".into(),
+            default_schema: "public".into(),
+            path: std::path::PathBuf::new(),
+            settings: Default::default(),
+            inventory: vec![
+                table(serde_json::json!({"id": 0, "table": {
+                    "name": "a", "schema": "test", "owner": "o",
+                    "partitions": [{"name": "a_1", "schema": "test",
+                                    "default": true},
+                                   {"name": "b", "schema": "test",
+                                    "for_values_in": [1]}],
+                }})),
+                table(serde_json::json!({"id": 1, "table": {
+                    "name": "a_1", "schema": "test", "owner": "o",
+                }})),
+                table(serde_json::json!({"id": 2, "table": {
+                    "name": "b", "schema": "test", "owner": "o",
+                }})),
+            ],
+        };
+        let key = |name: &str| ObjectKey {
+            desc: constants::ObjectType::Table,
+            schema: "test".into(),
+            name: name.into(),
+        };
+        let kept = vec![
+            (vec![key("a_1"), key("a")], String::from("test.a_1x")),
+            (vec![key("b")], String::from("test.b_x")),
+            (vec![key("c"), key("z")], String::from("test.c_x")),
+        ];
+        // z is a table that only the database has, thus the plan drops
+        // it, and c with it
+        let z: crate::models::Table = serde_json::from_value(
+            serde_json::json!({"name": "z", "schema": "test", "owner": "o"}),
+        )
+        .unwrap();
+        let diff = Diff {
+            items: BTreeMap::new(),
+            changed: BTreeMap::new(),
+            removed: BTreeMap::from([(key("z"), Definition::Table(z))]),
+            owned: BTreeSet::new(),
+            owner_changed: BTreeSet::new(),
+            gated: BTreeSet::new(),
+        };
+        let resolutions = BTreeMap::from([(0, Resolution::Replace)]);
+        let args = |argv: &[&str]| match cli::Cli::parse_from(argv).action {
+            cli::Action::Deploy(deploy) => deploy,
+            _ => unreachable!("parsed the deploy subcommand"),
+        };
+        let allow = args(&["pglifecycle", "deploy", "--allow-drop", "p"]);
+        assert_eq!(
+            undropped_partitions(
+                &project,
+                &diff,
+                &resolutions,
+                kept.clone(),
+                &allow
+            ),
+            ["test.b_x"]
+        );
+        let withheld = args(&["pglifecycle", "deploy", "p"]);
+        assert_eq!(
+            undropped_partitions(
+                &project,
+                &diff,
+                &resolutions,
+                kept,
+                &withheld
+            ),
+            ["test.a_1x", "test.b_x", "test.c_x"]
         );
     }
 }

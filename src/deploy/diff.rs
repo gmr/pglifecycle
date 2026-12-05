@@ -303,10 +303,33 @@ fn compare(desc: ObjectType) -> Compare {
 }
 
 pub fn diff(project: &Project, assembly: &Assembly) -> Diff {
+    diff_database(project, database_index(assembly), &KeptIndexes::new())
+}
+
+/// [`diff`], but the database keeps each partition that the project
+/// does not have, for example a dated partition that a job makes at
+/// runtime. The result has the names of these partitions, which the
+/// plan does not drop or detach, each with the keys of the tables that
+/// the database has it in: the project's table that it is a partition
+/// of (directly, or through other kept partitions), and the tables that
+/// this table is a partition of in the database
+pub fn diff_keeping_partitions(
+    project: &Project,
+    assembly: &Assembly,
+) -> (Diff, Vec<(Vec<ObjectKey>, String)>) {
     let mut database = database_index(assembly);
+    let (kept, implied) = without_unlisted_partitions(project, &mut database);
+    (diff_database(project, database, &implied), kept)
+}
+
+fn diff_database(
+    project: &Project,
+    mut database: BTreeMap<ObjectKey, Definition>,
+    kept: &KeptIndexes,
+) -> Diff {
     super::alter::operator::align(project, &mut database);
     super::alter::operator_class::align(project, &mut database);
-    fold_implied_partitions(project, &mut database);
+    fold_implied_partitions(project, &mut database, kept);
     without_dropped_partitions(project, &mut database);
     let partition_parents = partition_parents(project);
     let mut items = BTreeMap::new();
@@ -481,10 +504,12 @@ fn partition_parents(
 /// partition that folds, or a partition that the project gives as a
 /// table of its own without that index. The index then has no ON ONLY,
 /// and the index of each such partition that is a table of its own is
-/// removed.
+/// removed. A partition that the database keeps and the project does not
+/// have counts with the indexes in `kept`.
 fn fold_implied_partitions(
     project: &Project,
     database: &mut BTreeMap<ObjectKey, Definition>,
+    kept: &KeptIndexes,
 ) {
     use super::alter::parent_index;
     let tables: BTreeMap<ObjectKey, &crate::models::Table> = project
@@ -505,7 +530,8 @@ fn fold_implied_partitions(
         // for each partition, the indexes of the parent, as (schema,
         // name), that an index that PostgreSQL makes in it is attached
         // to
-        let mut implied = Vec::new();
+        let mut implied = kept.get(&parent_key).cloned().unwrap_or_default();
+        let kept_count = implied.len();
         // the partitions that are tables of their own
         let mut attached = Vec::new();
         for partition in repo.partitions.iter().flatten() {
@@ -596,8 +622,11 @@ fn fold_implied_partitions(
         else {
             continue;
         };
-        let count = parent.partitions.as_ref().map_or(0, Vec::len);
-        if implied.is_empty() || implied.len() != count {
+        let count =
+            parent.partitions.as_ref().map_or(0, Vec::len) + kept_count;
+        // pg_dump writes ON ONLY also for a table with no partitions,
+        // where it is the same as CREATE INDEX
+        if repo.partition.is_none() || implied.len() != count {
             continue;
         }
         let mut made = BTreeSet::new();
@@ -696,6 +725,134 @@ fn unfold_partition(
     database.insert(key, Definition::Table(table));
 }
 
+/// Remove from the database each partition, of a table that the
+/// project has, that the project does not have: neither as a
+/// partition of the table nor as a table. The partition goes from its
+/// table and, when the database has it as a table of its own, that
+/// table goes too. The partitions of such a table that the project
+/// does not have as tables go with it, and so do the sequences that
+/// the columns of these tables own, and the schemas of these partitions
+/// and sequences that the project does not have. Returns the qualified
+/// names of the partitions, each with the keys of the tables that the
+/// database has it in (see [`diff_keeping_partitions`]), and, by the
+/// key of each table, the indexes
+/// of the table that an index of each of its partitions is attached to
+/// (see [`fold_implied_partitions`])
+fn without_unlisted_partitions(
+    project: &Project,
+    database: &mut BTreeMap<ObjectKey, Definition>,
+) -> (Vec<(Vec<ObjectKey>, String)>, KeptIndexes) {
+    use super::alter::parent_index;
+    // the table that the database has each partition in
+    let attached_to: BTreeMap<ObjectKey, ObjectKey> = database
+        .iter()
+        .filter_map(|(key, definition)| match definition {
+            Definition::Table(table) => Some((key, table)),
+            _ => None,
+        })
+        .flat_map(|(key, table)| {
+            table.partitions.iter().flatten().map(move |p| {
+                (table_object_key(&p.schema, &p.name), key.clone())
+            })
+        })
+        .collect();
+    let listed: BTreeSet<ObjectKey> = project
+        .inventory
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.desc,
+                ObjectType::Table | ObjectType::Sequence | ObjectType::Schema
+            )
+        })
+        .map(|item| ObjectKey::new(item.desc, &item.definition))
+        .collect();
+    let taken = take_unlisted_partitions(project, database, false);
+    let mut implied = KeptIndexes::new();
+    for (parent, partition) in &taken {
+        let key = table_object_key(&partition.schema, &partition.name);
+        let parents = match database.get(&key) {
+            Some(Definition::Table(table)) => table
+                .indexes
+                .iter()
+                .flatten()
+                .filter_map(|i| i.parent.as_deref())
+                .map(|p| parent_index(p, &table.schema))
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        implied.entry(parent.clone()).or_default().push(parents);
+    }
+    let mut partitions = taken;
+    let mut index = 0;
+    while let Some((parent, partition)) = partitions.get(index).cloned() {
+        index += 1;
+        let key = table_object_key(&partition.schema, &partition.name);
+        if let Some(Definition::Table(table)) = database.remove(&key) {
+            partitions.extend(
+                table
+                    .partitions
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| {
+                        !listed.contains(&table_object_key(&p.schema, &p.name))
+                    })
+                    .map(|p| (parent.clone(), p)),
+            );
+        }
+    }
+    let kept: Vec<(Vec<ObjectKey>, String)> = partitions
+        .iter()
+        .map(|(parent, p)| {
+            let mut tables = vec![parent.clone()];
+            while let Some(table) = tables
+                .last()
+                .and_then(|key| attached_to.get(key))
+                .filter(|key| !tables.contains(key))
+            {
+                tables.push(table.clone());
+            }
+            (tables, super::alter::qualified(&p.schema, &p.name))
+        })
+        .collect();
+    // the column names that a sequence's OWNED BY can give start with
+    // the qualified name of the table and a period
+    let prefixes: Vec<String> = kept
+        .iter()
+        .map(|(_, table)| format!("{}.", super::alter::names::name(table)))
+        .collect();
+    let mut schemas: BTreeSet<String> =
+        partitions.iter().map(|(_, p)| p.schema.clone()).collect();
+    database.retain(|key, definition| {
+        let Definition::Sequence(sequence) = definition else {
+            return true;
+        };
+        let keep = listed.contains(key)
+            || !sequence.owned_by.as_deref().is_some_and(|column| {
+                let column = super::alter::names::name(column);
+                prefixes.iter().any(|prefix| column.starts_with(prefix))
+            });
+        if !keep {
+            schemas.insert(key.schema.clone());
+        }
+        keep
+    });
+    // PostgreSQL refuses to drop a schema that a kept table or sequence
+    // is in
+    database.retain(|key, _| {
+        key.desc != ObjectType::Schema
+            || listed.contains(key)
+            || !schemas.contains(&key.name)
+    });
+    (kept, implied)
+}
+
+/// By the key of a partitioned table, for each partition that the
+/// database keeps and the project does not have, the indexes of the
+/// table, as (schema, name), that an index of the partition is
+/// attached to
+type KeptIndexes = BTreeMap<ObjectKey, Vec<BTreeSet<(String, String)>>>;
+
 /// Remove from each partitioned table of the database the partitions
 /// that are tables of their own (`attached: true`) and that the project
 /// does not have: neither as a table nor as a partition of the table.
@@ -706,12 +863,25 @@ fn without_dropped_partitions(
     project: &Project,
     database: &mut BTreeMap<ObjectKey, Definition>,
 ) {
+    take_unlisted_partitions(project, database, true);
+}
+
+/// Take from each partitioned table of the database that the project
+/// has the partitions that the project does not have, neither as a
+/// partition of the table nor as a table; with `only_attached`, only
+/// those that are tables of their own (`attached: true`)
+fn take_unlisted_partitions(
+    project: &Project,
+    database: &mut BTreeMap<ObjectKey, Definition>,
+    only_attached: bool,
+) -> Vec<(ObjectKey, crate::models::TablePartition)> {
     let tables: BTreeSet<ObjectKey> = project
         .inventory
         .iter()
         .filter(|item| item.desc == ObjectType::Table)
         .map(|item| ObjectKey::new(item.desc, &item.definition))
         .collect();
+    let mut taken = Vec::new();
     for item in &project.inventory {
         let Definition::Table(repo) = &item.definition else {
             continue;
@@ -720,20 +890,23 @@ fn without_dropped_partitions(
         let Some(Definition::Table(db)) = database.get_mut(&key) else {
             continue;
         };
-        let Some(partitions) = db.partitions.as_mut() else {
+        let Some(partitions) = db.partitions.take() else {
             continue;
         };
-        partitions.retain(|partition| {
-            let listed = repo.partitions.iter().flatten().any(|p| {
-                p.schema == partition.schema && p.name == partition.name
+        let (kept, unlisted): (Vec<_>, Vec<_>) =
+            partitions.into_iter().partition(|partition| {
+                let listed = repo.partitions.iter().flatten().any(|p| {
+                    p.schema == partition.schema && p.name == partition.name
+                });
+                let key = table_object_key(&partition.schema, &partition.name);
+                (only_attached && partition.attached != Some(true))
+                    || listed
+                    || tables.contains(&key)
             });
-            let key = table_object_key(&partition.schema, &partition.name);
-            partition.attached != Some(true) || listed || tables.contains(&key)
-        });
-        if partitions.is_empty() {
-            db.partitions = None;
-        }
+        db.partitions = (!kept.is_empty()).then_some(kept);
+        taken.extend(unlisted.into_iter().map(|p| (key.clone(), p)));
     }
+    taken
 }
 
 /// Whether a sequence is owned by the same column in the project and
@@ -4397,6 +4570,82 @@ mod tests {
             panic!("expected a table");
         };
         assert_eq!(db.partitions, parent.partitions);
+    }
+
+    /// Without --allow-drop-partitions, a partition that the project
+    /// does not have is kept: the table is not dropped and the parent
+    /// is unchanged, whether the database has the partition as a table
+    /// of its own or by its bounds only. A listed partition stays
+    #[test]
+    fn unlisted_partition_is_kept() {
+        let (parent, child) = pulled_partitions();
+        let mut repo = parent.clone();
+        repo.partitions = None;
+        let project = tables_project(vec![repo]);
+        let mut assembly = Assembly::default();
+        assembly.tables = vec![parent.clone(), child.clone()];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert!(result.removed.is_empty(), "{:?}", result.removed);
+        assert_eq!(kept, ["test.parted_1"]);
+
+        // by its bounds only: no DROP TABLE from the parent's change
+        let mut bounds = parent.clone();
+        bounds.partitions.as_mut().unwrap()[0].attached = None;
+        let mut repo = bounds.clone();
+        repo.partitions = None;
+        let project = tables_project(vec![repo]);
+        assembly.tables = vec![bounds];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert_eq!(kept, ["test.parted_1"]);
+
+        // a listed partition is compared as before
+        let project = tables_project(vec![bounds_only(&parent)]);
+        assembly.tables = vec![parent, child];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert!(kept.is_empty());
+    }
+
+    /// The partitions of a kept partition are kept with it, and so are
+    /// the sequences that the columns of these partitions own
+    #[test]
+    fn partitions_of_a_kept_partition_are_kept() {
+        let (parent, mut child) = pulled_partitions();
+        child.partitions = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "parted_1a", "schema": "test",
+                "for_values_from": 0, "for_values_to": 5,
+                "attached": true,
+            }))
+            .unwrap(),
+        ]);
+        let grandchild = models::Table {
+            name: String::from("parted_1a"),
+            partitions: None,
+            ..child.clone()
+        };
+        let mut repo = parent.clone();
+        repo.partitions = None;
+        let project = tables_project(vec![repo]);
+        let mut assembly = Assembly::default();
+        assembly.tables = vec![parent, child, grandchild];
+        assembly.sequences = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "parted_1a_id_seq", "schema": "test",
+                "owner": "postgres", "owned_by": "test.parted_1a.id",
+            }))
+            .unwrap(),
+        ];
+        let (result, kept) = diff_keeping_partitions(&project, &assembly);
+        let kept: Vec<_> = kept.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(result.items[&0], Change::Unchanged);
+        assert!(result.removed.is_empty(), "{:?}", result.removed);
+        assert_eq!(kept, ["test.parted_1", "test.parted_1a"]);
     }
 
     /// An attached partition gets each NOT NULL of its parent that it
