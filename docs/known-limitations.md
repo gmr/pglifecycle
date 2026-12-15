@@ -88,21 +88,27 @@ These limits are new on this page:
   them.
 - **A relative time word in a default or a partition bound.** A
   string literal with the word `now`, `today`, `tomorrow` or
-  `yesterday` (for example `'today 12:00:00'::timestamptz`) is not
-  a form that `pull` can write back. PostgreSQL reads the word once,
-  when the `CREATE` or `ALTER` runs, and keeps the value that it
-  computed (`'2026-12-15 12:00:00+00'::timestamp with time zone`).
-  The project still has the word, so `deploy` plans the change again
-  on each run (`SET DEFAULT` for a default), also after `--apply`. For
-  this reason deploy does not send such a value to the server to find
-  the stored form (for a default, when the column or a cast has a date
-  or time type), and it compares the text. This is the same with a
-  live database and with `--dump`. Write a fixed literal
-  (`'2026-01-01 12:00:00+00'`) in the project. A default that calls a
-  function, such as `now()` or `CURRENT_TIMESTAMP`, is not affected:
-  PostgreSQL keeps the call, and the plan is empty. For a value that
-  must change with time, do not keep it in the project: set it in a
-  trigger, or in a job that runs on the database.
+  `yesterday` that PostgreSQL reads as a date or time (for example
+  `'today 12:00:00'::timestamptz`) is not a form that `pull` can write
+  back. PostgreSQL reads the word once, when the `CREATE` or `ALTER`
+  runs, and keeps the value that it computed
+  (`'2026-12-15 12:00:00+00'::timestamp with time zone`). The project
+  still has the word, so `deploy` plans the change again on each run
+  (`SET DEFAULT` for a default), also after `--apply`. Here the change
+  is not harmless: when the plan is applied on a later day, PostgreSQL
+  reads the word again, and the later inserts get another default.
+  For this reason deploy does not send such a value to the server to
+  find the stored form (for a default, when the column or a cast has a
+  date or time type), and it compares the text. This is the same with
+  a live database and with `--dump`. A text default is not affected:
+  `DEFAULT 'now'` on a text column stays text, and it is not a change.
+  Write a fixed literal in the stored form
+  (`'2026-01-01 12:00:00+00'::timestamp with time zone`) in the
+  project. A default that calls a function, such as `now()` or
+  `CURRENT_TIMESTAMP`, is not affected: PostgreSQL keeps the call, and
+  the plan is empty. For a value that must change with time, do not
+  keep it in the project: set it in a trigger, or in a job that runs
+  on the database.
 
 ## Deploy: order and rebuild limits
 
