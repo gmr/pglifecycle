@@ -755,6 +755,15 @@ mod tests {
     }
 
     #[test]
+    fn a_space_before_the_argument_list_is_not_in_the_name() {
+        // SQL allows `f (text)`: the routine is `f`, as in every path
+        // that reads a routine name (build, deploy, pull)
+        assert_eq!(split_signature("f (text)"), Some(("f", "text)")));
+        assert_eq!(split_signature("f(x) ()"), Some(("f(x)", ")")));
+        assert_eq!(quote_routine_name("Fn  (text)"), "\"Fn\"(text)");
+    }
+
+    #[test]
     fn splits_a_routine_at_its_argument_list() {
         assert_eq!(split_signature("f(integer)"), Some(("f", "integer)")));
         assert_eq!(
