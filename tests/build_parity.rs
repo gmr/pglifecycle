@@ -3017,9 +3017,7 @@ fn comments_a_role_user_and_group_as_a_role() {
         definition,
         dependencies: BTreeSet::new(),
     };
-    let named = |name: &str| {
-        serde_json::json!({"name": name, "comment": format!("the {name}")})
-    };
+    let named = |name: &str| serde_json::json!({"name": name, "comment": format!("the {name}")});
     let inventory = vec![
         item(
             0,
