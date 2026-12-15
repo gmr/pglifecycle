@@ -228,7 +228,8 @@ fn skip_quoted(
 /// and `integer)`. The argument list is the parenthesized text at the
 /// end, so a name can contain `(`, and a `(` in a quoted type is not
 /// the split point. A name with no argument list at its end gives
-/// `None`.
+/// `None`. Space before the list is not part of the name, as in SQL:
+/// `f (text)` is `f`.
 pub fn split_signature(value: &str) -> Option<(&str, &str)> {
     let bytes = value.trim_end().as_bytes();
     if bytes.last() != Some(&b')') {
@@ -242,7 +243,7 @@ pub fn split_signature(value: &str) -> Option<(&str, &str)> {
             b'(' if !quoted => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some((&value[..i], &value[i + 1..]));
+                    return Some((value[..i].trim_end(), &value[i + 1..]));
                 }
             }
             _ => {}
