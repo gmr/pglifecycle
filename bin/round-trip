@@ -41,6 +41,8 @@ export PGHOST PGPORT PGUSER
 SOURCE_DB="${NAME}_source"
 RESTORED_DB="${NAME}_restored"
 OWNED_DB="${NAME}_owned"
+SPACE_DB="${NAME}_space"
+SPACE_RESTORED_DB="${NAME}_space_restored"
 SETTINGS_ROLE="${NAME}_settings"
 SETTINGS_USER="${NAME} Settings User"
 TABLESPACE="${NAME} Space"
@@ -83,6 +85,8 @@ cleanup() {
         >/dev/null 2>&1 || true
     bin/drop-database "${OWNED_DB}" \
         >/dev/null 2>&1 || true
+    bin/drop-database "${SPACE_DB}" >/dev/null 2>&1 || true
+    bin/drop-database "${SPACE_RESTORED_DB}" >/dev/null 2>&1 || true
     bin/drop-database "${SOURCE_DB}" \
         >/dev/null 2>&1 || true
     for db in "${ENC_DB_PREFIX}_latin1" "${ENC_DB_PREFIX}_utf8"; do
@@ -436,6 +440,52 @@ SQL
         echo "Tablespace gate FAILED: the tablespaces differ" >&2
         exit 1
     fi
+    # An index in a tablespace: pg_dump writes it in SET
+    # default_tablespace and the TOC entry, not in CREATE INDEX. Pull
+    # writes it on the index, build restores it there, and deploy of
+    # the pulled project against its source plans nothing.
+    echo "==> Index in a tablespace: pull, build, restore, deploy"
+    psql -d postgres -q -v ON_ERROR_STOP=1 \
+        -c "GRANT CREATE ON TABLESPACE \"${TABLESPACE}\" TO ${PGUSER}"
+    bin/drop-database "${SPACE_DB}"
+    psql -d postgres -q -c "CREATE DATABASE ${SPACE_DB}"
+    psql -d "${SPACE_DB}" -q -v ON_ERROR_STOP=1 <<SQL
+CREATE TABLE things (id integer PRIMARY KEY, v integer);
+CREATE INDEX things_v_i ON things (v) TABLESPACE "${TABLESPACE}";
+SQL
+    index_space() {
+        psql -d "$1" -tAX -v ON_ERROR_STOP=1 -c "
+            SELECT tablespace FROM pg_indexes
+             WHERE indexname = 'things_v_i'"
+    }
+    ./target/debug/pglifecycle pull -d "${SPACE_DB}" --no-roles \
+        "${WORKDIR}/space-project"
+    if ! grep -q "tablespace: ${TABLESPACE}" \
+            "${WORKDIR}/space-project/tables/public/things.yaml"; then
+        echo "Index tablespace gate FAILED: pull wrote no tablespace" >&2
+        exit 1
+    fi
+    ./target/debug/pglifecycle build "${WORKDIR}/space-project" \
+        "${WORKDIR}/space.dump"
+    bin/drop-database "${SPACE_RESTORED_DB}"
+    psql -d postgres -q -c "CREATE DATABASE ${SPACE_RESTORED_DB}"
+    pg_restore -d "${SPACE_RESTORED_DB}" --exit-on-error \
+        "${WORKDIR}/space.dump"
+    if [ "$(index_space "${SPACE_RESTORED_DB}")" != "${TABLESPACE}" ]; then
+        echo "Index tablespace gate FAILED: the restored index is not" \
+            "in the tablespace" >&2
+        exit 1
+    fi
+    ./target/debug/pglifecycle deploy -d "${SPACE_DB}" \
+        -o "${WORKDIR}/space-plan.sql" "${WORKDIR}/space-project"
+    if grep -qiE "INDEX" "${WORKDIR}/space-plan.sql"; then
+        cat "${WORKDIR}/space-plan.sql" >&2
+        echo "Index tablespace gate FAILED: deploy plans a change" >&2
+        exit 1
+    fi
+    echo "Index tablespace gate passed: pull, build and deploy agree"
+    bin/drop-database "${SPACE_RESTORED_DB}"
+    bin/drop-database "${SPACE_DB}"
     drop_tablespace
 fi
 

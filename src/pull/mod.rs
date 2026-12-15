@@ -3982,6 +3982,54 @@ mod tests {
         assert!(comments.contains(&(2, Some("two arguments"))));
     }
 
+    /// pg_dump writes the tablespace of an index in `SET
+    /// default_tablespace` and in the TOC entry, never in the CREATE
+    /// INDEX statement
+    #[test]
+    fn index_takes_the_tablespace_of_its_entry() {
+        let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
+        add(&mut dump, OT::Schema, "", "test", "CREATE SCHEMA test;");
+        add(
+            &mut dump,
+            OT::Table,
+            "test",
+            "t",
+            "CREATE TABLE test.t (id integer, v integer, w integer);",
+        );
+        let in_space = dump
+            .add_entry(
+                OT::Index,
+                Some("test"),
+                Some("t_v_i"),
+                Some("postgres"),
+                Some("CREATE INDEX t_v_i ON test.t USING btree (v);"),
+                None,
+                None,
+                &[],
+            )
+            .expect("add_entry failed");
+        dump.get_entry_mut(in_space).unwrap().tablespace =
+            Some("ts1".to_string());
+        add(
+            &mut dump,
+            OT::Index,
+            "test",
+            "t_w_i",
+            "CREATE INDEX t_w_i ON test.t USING btree (w);",
+        );
+        let mut assembly = Assembly::default();
+        assembly.ingest(&dump).unwrap();
+        let indexes = assembly.tables[0].indexes.as_ref().unwrap();
+        let tablespace = |name: &str| {
+            indexes
+                .iter()
+                .find(|i| i.name == name)
+                .and_then(|i| i.tablespace.as_deref())
+        };
+        assert_eq!(tablespace("t_v_i"), Some("ts1"));
+        assert_eq!(tablespace("t_w_i"), None);
+    }
+
     #[test]
     fn procedure_comments_fall_back_to_the_name() {
         let mut dump = libpgdump::new("fixtures", "UTF8", "18.0").unwrap();
