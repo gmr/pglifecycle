@@ -1542,7 +1542,14 @@ impl Assembly {
                     None => self.user_mappings.push(mapping),
                 }
             }
-            Statement::CreateIndex { table, index } => {
+            Statement::CreateIndex { table, mut index } => {
+                // pg_dump does not write TABLESPACE in CREATE INDEX: it
+                // sets default_tablespace and names the tablespace in
+                // the TOC entry
+                if index.tablespace.is_none() {
+                    index.tablespace =
+                        entry.tablespace.clone().filter(|t| !t.is_empty());
+                }
                 let schema = table.schema.clone().unwrap_or_default();
                 let location_key = (schema.clone(), index.name.clone());
                 if let Some(&idx) =
