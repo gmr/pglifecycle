@@ -135,6 +135,13 @@ fn object_identity(definition: &Definition) -> (String, String) {
 /// `fn(integer)` (mirrors [`crate::models::Function::identity`]). A
 /// parameter type has no typmod (see [`identity_type`]).
 fn function_key_name(function: &crate::models::Function) -> String {
+    if let Some(key) = shorthand_key(function) {
+        return key;
+    }
+    let base = crate::project::routine_base_name(
+        &function.name,
+        &function.parameters,
+    );
     let args: Vec<String> = function
         .parameters
         .iter()
@@ -152,7 +159,17 @@ fn function_key_name(function: &crate::models::Function) -> String {
             parts.join(" ")
         })
         .collect();
-    format!("{}({})", function.name, args.join(", "))
+    format!("{base}({})", args.join(", "))
+}
+
+/// The identity of a routine with no `parameters` whose name ends in
+/// its argument types (`f(text, text)`, `z()`): the name without the
+/// list, and the types as [`identity_type`] writes them, as for the
+/// parameters that `pull` writes for it. `None` for any other routine.
+fn shorthand_key(function: &crate::models::Function) -> Option<String> {
+    let (base, types) =
+        crate::project::name_arguments(&function.name, &function.parameters)?;
+    Some(format!("{base}({})", types.join(", ")))
 }
 
 /// The function's parameter *types* only, in the format pg_dump's
@@ -162,19 +179,23 @@ fn function_key_name(function: &crate::models::Function) -> String {
 /// by their literal tag, which does not carry argument names, so it
 /// cannot be compared against [`function_key_name`]'s identity
 /// signature directly; this gives that pass a key in the same shape. A
-/// name that has its argument list and no `parameters` keeps its list,
-/// as `build` does.
+/// name that has its argument list and no `parameters` gives the
+/// types of its list (see [`shorthand_key`]).
 pub(crate) fn function_tag_name(function: &crate::models::Function) -> String {
-    let parameters = function.parameters.as_deref().unwrap_or_default();
-    if parameters.is_empty() && function.name.contains('(') {
-        return function.name.clone();
+    if let Some(key) = shorthand_key(function) {
+        return key;
     }
+    let parameters = function.parameters.as_deref().unwrap_or_default();
+    let base = crate::project::routine_base_name(
+        &function.name,
+        &function.parameters,
+    );
     let args: Vec<String> = parameters
         .iter()
         .filter(|p| p.mode != "OUT" && p.mode != "TABLE")
         .map(|p| identity_type(&p.data_type))
         .collect();
-    format!("{}({})", function.name, args.join(", "))
+    format!("{base}({})", args.join(", "))
 }
 
 impl std::fmt::Display for ObjectKey {
@@ -1072,6 +1093,38 @@ pub(crate) fn same(a: &Definition, b: &Definition) -> bool {
     normalized(a) == normalized(b)
 }
 
+/// The name and parameters of a routine as `pull` writes them: a
+/// routine with no `parameters` that gives its argument types at the
+/// end of its name is its bare name with an `IN` parameter of each
+/// type, and a name that repeats the types of its parameters is its
+/// bare name.
+fn expand_routine_name(
+    name: &str,
+    parameters: &Option<Vec<crate::models::FunctionParameter>>,
+) -> (String, Option<Vec<crate::models::FunctionParameter>>) {
+    match crate::project::name_arguments(name, parameters) {
+        Some((base, types)) => (
+            base.to_string(),
+            Some(
+                types
+                    .into_iter()
+                    .map(|data_type| crate::models::FunctionParameter {
+                        mode: "IN".to_string(),
+                        data_type,
+                        name: None,
+                        default: None,
+                    })
+                    .collect(),
+            )
+            .filter(|parameters: &Vec<_>| !parameters.is_empty()),
+        ),
+        None => (
+            crate::project::routine_base_name(name, parameters).to_string(),
+            parameters.clone(),
+        ),
+    }
+}
+
 /// A definition as a JSON value with the fields deploy does not
 /// manage removed and type aliases canonicalized
 fn normalized(definition: &Definition) -> Value {
@@ -1106,12 +1159,15 @@ fn normalized(definition: &Definition) -> Value {
             &canonical
         }
         Definition::Function(function) => {
+            let (name, parameters) =
+                expand_routine_name(&function.name, &function.parameters);
             canonical = Definition::Function(Function {
+                name,
                 configuration: function
                     .configuration
                     .as_ref()
                     .map(canonical_settings),
-                parameters: function.parameters.as_ref().map(|parameters| {
+                parameters: parameters.as_ref().map(|parameters| {
                     parameters
                         .iter()
                         .map(|p| crate::models::FunctionParameter {
@@ -1131,7 +1187,11 @@ fn normalized(definition: &Definition) -> Value {
         }
         Definition::Procedure(procedure) => {
             let procedure = procedure.canonical();
+            let (name, parameters) =
+                expand_routine_name(&procedure.name, &procedure.parameters);
             canonical = Definition::Procedure(crate::models::Procedure {
+                name,
+                parameters,
                 definition: procedure.definition.as_deref().map(|body| {
                     canonical_definition(body, procedure.language.as_deref())
                 }),
