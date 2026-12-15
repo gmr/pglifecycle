@@ -1438,8 +1438,8 @@ fn index_expressions(indexes: Option<&mut Vec<crate::models::Index>>) {
 /// as equal:
 ///
 /// - a key given as one column name is a list of one column
-/// - a default given as a number is its text; pull writes a boolean
-///   default as a boolean
+/// - a default given as a number or a boolean is its text, as pull
+///   writes it
 /// - a foreign key with no name gets the name PostgreSQL generates
 fn normalize_table(table: &mut crate::models::Table) {
     use crate::models::ConstraintColumns;
@@ -1453,7 +1453,9 @@ fn normalize_table(table: &mut crate::models::Table) {
         }
     }
     for column in table.columns.iter_mut().flatten() {
-        if let Some(default @ Value::Number(_)) = &mut column.default {
+        if let Some(default @ (Value::Number(_) | Value::Bool(_))) =
+            &mut column.default
+        {
             *default = Value::String(default.to_string());
         }
     }
