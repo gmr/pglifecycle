@@ -75,6 +75,36 @@ fn matching_database_is_an_empty_plan() {
 }
 
 #[test]
+fn function_named_with_an_argument_list_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("fixtures.dump");
+    fixture_archive(&archive);
+    let project = dir.path().join("project");
+    pull_project(&archive, &project);
+
+    // `name: set_last_modified()` is the function that pull writes as
+    // `name: set_last_modified`
+    let file = project.join("functions/test/set_last_modified.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("name: set_last_modified\n"));
+    std::fs::write(
+        &file,
+        text.replace(
+            "name: set_last_modified\n",
+            "name: set_last_modified()\n",
+        ),
+    )
+    .unwrap();
+
+    let script = deploy_script(&project, &archive, &[]);
+
+    assert!(
+        script.contains("-- no changes"),
+        "expected an empty plan, got:\n{script}"
+    );
+}
+
+#[test]
 fn missing_objects_are_created() {
     let dir = tempfile::tempdir().unwrap();
     let baseline = dir.path().join("fixtures.dump");

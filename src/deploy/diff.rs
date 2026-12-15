@@ -4307,6 +4307,80 @@ mod tests {
     }
 
     #[test]
+    fn function_shorthand_name_is_the_pulled_identity() {
+        // `name: f(text, text)` with no parameters is `f` with two
+        // text arguments, as pull writes it, so the two compare equal
+        let routine = |name: &str, parameters: &[&str]| {
+            let mut value = serde_json::json!({
+                "name": name, "schema": "test", "owner": "postgres",
+                "returns": "text", "language": "sql",
+                "definition": "SELECT 1",
+            });
+            if !parameters.is_empty() {
+                value["parameters"] = parameters
+                    .iter()
+                    .map(|t| serde_json::json!({"mode": "IN", "data_type": t}))
+                    .collect();
+            }
+            value
+        };
+        let cases: [(&str, &[&str]); 4] = [
+            ("f(text, text)", &["text", "text"]),
+            ("f(int4)", &["integer"]),
+            ("f(INTEGER, character varying)", &["int4", "varchar"]),
+            ("z()", &[]),
+        ];
+        for (shorthand, types) in cases {
+            let base = shorthand.split('(').next().unwrap();
+            let written = function(routine(shorthand, &[]));
+            let pulled = function(routine(base, types));
+            assert_eq!(
+                ObjectKey::new(ObjectType::Function, &written),
+                ObjectKey::new(ObjectType::Function, &pulled),
+                "key of {shorthand}"
+            );
+            assert_eq!(
+                normalized(&written),
+                normalized(&pulled),
+                "comparison of {shorthand}"
+            );
+            let proc = |name: &str, types: &[&str]| {
+                let mut value = routine(name, types);
+                value.as_object_mut().unwrap().remove("returns");
+                procedure(value)
+            };
+            assert_eq!(
+                ObjectKey::new(ObjectType::Procedure, &proc(shorthand, &[])),
+                ObjectKey::new(ObjectType::Procedure, &proc(base, types)),
+                "procedure key of {shorthand}"
+            );
+            assert_eq!(
+                normalized(&proc(shorthand, &[])),
+                normalized(&proc(base, types)),
+                "procedure comparison of {shorthand}"
+            );
+        }
+        // a name that has parentheses and the empty list is the
+        // routine of that name with no arguments
+        let paren = function(routine("z(x)()", &[]));
+        assert_eq!(
+            ObjectKey::new(ObjectType::Function, &paren).name,
+            "z(x)()"
+        );
+        // different types are a different function
+        assert_ne!(
+            ObjectKey::new(
+                ObjectType::Function,
+                &function(routine("f(text)", &[]))
+            ),
+            ObjectKey::new(
+                ObjectType::Function,
+                &function(routine("f(text, text)", &[]))
+            )
+        );
+    }
+
+    #[test]
     fn objects_with_no_data_compare_in_canonical_form() {
         let statistics = |owner: &str, kinds: serde_json::Value| {
             Definition::Statistics(
