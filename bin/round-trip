@@ -78,6 +78,10 @@ drop_tablespace() {
 cleanup() {
     rm -rf "$WORKDIR"
     drop_settings_roles >/dev/null 2>&1 || true
+    # the databases with an index in the tablespace go first: DROP
+    # TABLESPACE fails while an object is in it
+    bin/drop-database "${SPACE_DB}" >/dev/null 2>&1 || true
+    bin/drop-database "${SPACE_RESTORED_DB}" >/dev/null 2>&1 || true
     drop_tablespace >/dev/null 2>&1 || true
     bin/drop-database "${ROLES_DB}" >/dev/null 2>&1 || true
     drop_project_roles >/dev/null 2>&1 || true
@@ -85,8 +89,6 @@ cleanup() {
         >/dev/null 2>&1 || true
     bin/drop-database "${OWNED_DB}" \
         >/dev/null 2>&1 || true
-    bin/drop-database "${SPACE_DB}" >/dev/null 2>&1 || true
-    bin/drop-database "${SPACE_RESTORED_DB}" >/dev/null 2>&1 || true
     bin/drop-database "${SOURCE_DB}" \
         >/dev/null 2>&1 || true
     for db in "${ENC_DB_PREFIX}_latin1" "${ENC_DB_PREFIX}_utf8"; do
@@ -446,7 +448,7 @@ SQL
     # the pulled project against its source plans nothing.
     echo "==> Index in a tablespace: pull, build, restore, deploy"
     psql -d postgres -q -v ON_ERROR_STOP=1 \
-        -c "GRANT CREATE ON TABLESPACE \"${TABLESPACE}\" TO ${PGUSER}"
+        -c "GRANT CREATE ON TABLESPACE \"${TABLESPACE}\" TO \"${PGUSER}\""
     bin/drop-database "${SPACE_DB}"
     psql -d postgres -q -c "CREATE DATABASE ${SPACE_DB}"
     psql -d "${SPACE_DB}" -q -v ON_ERROR_STOP=1 <<SQL
