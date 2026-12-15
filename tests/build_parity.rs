@@ -3003,3 +3003,66 @@ fn quotes_tablespace_names() {
         assert!(defn.contains(expected), "{expected:?} in {defn}");
     }
 }
+
+/// Deviation 148: the comment of a role, a user or a group is a
+/// `COMMENT ON ROLE` statement, the only form PostgreSQL has. The
+/// Python wrote `COMMENT ON USER` and `COMMENT ON GROUP`, which are a
+/// syntax error, so a project with a commented user or group did not
+/// restore.
+#[test]
+fn comments_a_role_user_and_group_as_a_role() {
+    let item = |id, desc, definition| Item {
+        id,
+        desc,
+        definition,
+        dependencies: BTreeSet::new(),
+    };
+    let named = |name: &str| {
+        serde_json::json!({"name": name, "comment": format!("the {name}")})
+    };
+    let inventory = vec![
+        item(
+            0,
+            ObjectType::Role,
+            Definition::Role(
+                serde_json::from_value(named("note_role")).unwrap(),
+            ),
+        ),
+        item(
+            1,
+            ObjectType::User,
+            Definition::User(
+                serde_json::from_value(named("note_user")).unwrap(),
+            ),
+        ),
+        item(
+            2,
+            ObjectType::Group,
+            Definition::Group(
+                serde_json::from_value(named("note_group")).unwrap(),
+            ),
+        ),
+    ];
+    let project = project::Project {
+        name: "role_comments".into(),
+        superuser: "postgres".into(),
+        default_schema: "public".into(),
+        path: std::path::PathBuf::new(),
+        settings: Default::default(),
+        inventory,
+    };
+    let dump = build::assemble(&project).unwrap().dump;
+    let defns: Vec<&str> = dump
+        .entries()
+        .iter()
+        .filter(|e| e.desc.as_str() == "COMMENT")
+        .filter_map(|e| e.defn.as_deref())
+        .collect();
+    for expected in [
+        "COMMENT ON ROLE note_role IS $$the note_role$$;\n;\n",
+        "COMMENT ON ROLE note_user IS $$the note_user$$;\n;\n",
+        "COMMENT ON ROLE note_group IS $$the note_group$$;\n;\n",
+    ] {
+        assert!(defns.contains(&expected), "{expected:?} in {defns:?}");
+    }
+}

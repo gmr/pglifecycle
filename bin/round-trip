@@ -290,8 +290,9 @@ fi
 # when it connects to a database, and the steps above do not see them.
 # A role and a user get settings that need quotes, a list setting with
 # one name that has a comma, and a string with a comma for a setting
-# that is not a list. The role also gets a comment and a setting with a
-# backslash and characters that are not ASCII, which pg_dumpall writes
+# that is not a list. The user gets a comment, and the role also gets a
+# comment and a setting with a backslash and characters that are not
+# ASCII, which pg_dumpall writes
 # as escape strings (E'...'). The comment and a setting have a newline
 # and a semicolon, thus pg_dumpall writes each of them on more than one
 # line; the second line of the comment starts with a backslash. The
@@ -315,6 +316,7 @@ ALTER ROLE "${SETTINGS_ROLE}" SET roundtrip.path TO 'C:\dossier\é';
 ALTER ROLE "${SETTINGS_ROLE}" SET roundtrip.note TO 'one;
 two';
 CREATE USER "${SETTINGS_USER}";
+COMMENT ON ROLE "${SETTINGS_USER}" IS 'a login role';
 ALTER ROLE "${SETTINGS_USER}" SET temp_tablespaces TO 'pg_default', 'a,b';
 ALTER ROLE "${SETTINGS_USER}" SET search_path TO '';
 SQL
@@ -452,11 +454,12 @@ printf -- '---\nname: roles\nsuperuser: %s\n' "${PGUSER}" \
     > "${WORKDIR}/roles-project/project.yaml"
 printf -- '---\nname: %s\n' "${ROLES_OWNER}" \
     > "${WORKDIR}/roles-project/roles/owner.yaml"
-printf -- '---\nname: %s\n' "${ROLES_GROUP}" \
+printf -- '---\nname: %s\ncomment: a group\n' "${ROLES_GROUP}" \
     > "${WORKDIR}/roles-project/groups/readers.yaml"
 cat > "${WORKDIR}/roles-project/users/reader.yaml" <<YAML
 ---
 name: ${ROLES_USER}
+comment: a user
 grants:
   schemata:
     app:
@@ -515,6 +518,19 @@ if [ "${owners}" != "${expected}" ]; then
     exit 1
 fi
 echo "Project roles gate passed: the roles own their objects"
+# PostgreSQL has COMMENT ON ROLE only, so the comment of a user and of
+# a group must restore as a role comment
+comments="$(psql -d "${ROLES_DB}" -tAX -v ON_ERROR_STOP=1 -c "
+    SELECT string_agg(shobj_description(oid, 'pg_authid'), ','
+                      ORDER BY rolname)
+      FROM pg_roles
+     WHERE rolname IN ('${ROLES_USER}', '${ROLES_GROUP}')")"
+if [ "${comments}" != "a user,a group" ]; then
+    echo "Project roles gate FAILED: the comments are '${comments}'," \
+        "not 'a user,a group'" >&2
+    exit 1
+fi
+echo "Project roles gate passed: the comments of a user and a group restore"
 bin/drop-database "${ROLES_DB}"
 drop_project_roles
 
