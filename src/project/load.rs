@@ -1156,7 +1156,7 @@ pub(crate) fn tag_signature(tag: &str) -> Option<(&str, Vec<String>)> {
         .iter()
         .map(|a| identity_type(a))
         .collect();
-    Some((name.trim_end(), arguments))
+    Some((crate::utils::trim_sql_end(name), arguments))
 }
 
 /// The argument types that PostgreSQL resolves a routine by, as

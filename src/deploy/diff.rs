@@ -1098,7 +1098,7 @@ pub(crate) fn same(a: &Definition, b: &Definition) -> bool {
 /// end of its name is its bare name with an `IN` parameter of each
 /// type, and a name that repeats the types of its parameters is its
 /// bare name.
-fn expand_routine_name(
+pub(crate) fn expand_routine_name(
     name: &str,
     parameters: &Option<Vec<crate::models::FunctionParameter>>,
 ) -> (String, Option<Vec<crate::models::FunctionParameter>>) {
