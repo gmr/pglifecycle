@@ -2040,6 +2040,95 @@ fn records_inventory_dependency_edges() {
     );
 }
 
+/// pg_restore keeps `default_tablespace` from the last entry that has a
+/// tablespace, and an entry with none does not reset it, so an index
+/// with no tablespace after one with a tablespace was made in that
+/// tablespace. pg_dump archives the empty string for the default
+/// tablespace, and the build has to as well.
+#[test]
+fn an_index_without_a_tablespace_does_not_inherit_the_previous_one() {
+    let item = |id, desc, definition| Item {
+        id,
+        desc,
+        definition,
+        dependencies: BTreeSet::new(),
+    };
+    let inventory = vec![
+        item(
+            0,
+            ObjectType::Schema,
+            Definition::Schema(
+                serde_json::from_value(serde_json::json!({
+                    "name": "app",
+                    "owner": "postgres",
+                }))
+                .unwrap(),
+            ),
+        ),
+        item(
+            1,
+            ObjectType::Table,
+            Definition::Table(
+                serde_json::from_value(serde_json::json!({
+                    "name": "things",
+                    "schema": "app",
+                    "owner": "postgres",
+                    "columns": [
+                        {"name": "id", "data_type": "integer"},
+                        {"name": "v", "data_type": "integer"},
+                        {"name": "w", "data_type": "integer"},
+                    ],
+                    "indexes": [
+                        {
+                            "name": "a_in_other",
+                            "columns": [{"name": "v"}],
+                            "tablespace": "other",
+                        },
+                        {"name": "plain_v", "columns": [{"name": "v"}]},
+                        {"name": "plain_w", "columns": [{"name": "w"}]},
+                    ],
+                }))
+                .unwrap(),
+            ),
+        ),
+    ];
+    let project = project::Project {
+        name: "spaces".into(),
+        superuser: "postgres".into(),
+        default_schema: "public".into(),
+        path: std::path::PathBuf::new(),
+        settings: Default::default(),
+        inventory,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("build.dump");
+    build::build(&project, &path).unwrap();
+    let dump = libpgdump::load(&path).unwrap();
+    // the tablespace that pg_restore makes each INDEX entry in
+    let mut current = String::new();
+    let mut made_in = Vec::new();
+    for entry in dump.entries() {
+        if let Some(tablespace) = &entry.tablespace {
+            current = tablespace.clone();
+        }
+        if entry.desc.as_str() == "INDEX" {
+            made_in.push((
+                entry.tag.clone().unwrap_or_default(),
+                current.clone(),
+            ));
+        }
+    }
+    made_in.sort();
+    assert_eq!(
+        made_in,
+        vec![
+            ("a_in_other".to_string(), "other".to_string()),
+            ("plain_v".to_string(), String::new()),
+            ("plain_w".to_string(), String::new()),
+        ]
+    );
+}
+
 /// Each entry that names a role, a user or a group of the project
 /// comes after it in the archive, and each entry in a tablespace of
 /// the project comes after the tablespace. pg_restore runs the entries

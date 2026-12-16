@@ -452,8 +452,10 @@ SQL
     bin/drop-database "${SPACE_DB}"
     psql -d postgres -q -c "CREATE DATABASE ${SPACE_DB}"
     psql -d "${SPACE_DB}" -q -v ON_ERROR_STOP=1 <<SQL
-CREATE TABLE things (id integer PRIMARY KEY, v integer);
+CREATE TABLE things (id integer PRIMARY KEY, v integer, w integer);
 CREATE INDEX things_v_i ON things (v) TABLESPACE "${TABLESPACE}";
+CREATE INDEX things_w_plain ON things (w);
+CREATE INDEX things_z_plain ON things (id, v);
 SQL
     index_space() {
         psql -d "$1" -tAX -v ON_ERROR_STOP=1 -c "
@@ -476,6 +478,17 @@ SQL
     if [ "$(index_space "${SPACE_RESTORED_DB}")" != "${TABLESPACE}" ]; then
         echo "Index tablespace gate FAILED: the restored index is not" \
             "in the tablespace" >&2
+        exit 1
+    fi
+    # an index with no tablespace, after the one with a tablespace in
+    # the archive, stays in the default tablespace
+    plain="$(psql -d "${SPACE_RESTORED_DB}" -tAX -v ON_ERROR_STOP=1 -c "
+        SELECT string_agg(indexname, ',' ORDER BY indexname)
+          FROM pg_indexes
+         WHERE indexname LIKE 'things\\_%plain' AND tablespace IS NOT NULL")"
+    if [ -n "${plain}" ]; then
+        echo "Index tablespace gate FAILED: the restored indexes" \
+            "${plain} are in a tablespace, not the default" >&2
         exit 1
     fi
     ./target/debug/pglifecycle deploy -d "${SPACE_DB}" \
