@@ -654,8 +654,9 @@ security_labels:
   so give such a key its name.
 
 - A primary key or unique constraint on one column can be the column
-  name alone (`primary_key: id`), and an integer default can be a
-  number (`default: 0`). Each is the same as the form `pull` writes.
+  name alone (`primary_key: id`), and a default can be a number
+  (`default: 0`, `default: 1.5`) or a boolean (`default: true`). Each
+  is the same as the form `pull` writes (`default: 'true'`).
   For a NULL default, write `default: 'NULL'` with quotes: YAML reads
   an unquoted `NULL` as no value, and the load fails.
 

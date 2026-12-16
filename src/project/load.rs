@@ -1438,8 +1438,8 @@ fn index_expressions(indexes: Option<&mut Vec<crate::models::Index>>) {
 /// as equal:
 ///
 /// - a key given as one column name is a list of one column
-/// - a default given as a number is its text; pull writes a boolean
-///   default as a boolean
+/// - a default given as a number or a boolean is its text, as pull
+///   writes it
 /// - a foreign key with no name gets the name PostgreSQL generates
 fn normalize_table(table: &mut crate::models::Table) {
     use crate::models::ConstraintColumns;
@@ -1453,7 +1453,9 @@ fn normalize_table(table: &mut crate::models::Table) {
         }
     }
     for column in table.columns.iter_mut().flatten() {
-        if let Some(default @ Value::Number(_)) = &mut column.default {
+        if let Some(default @ (Value::Number(_) | Value::Bool(_))) =
+            &mut column.default
+        {
             *default = Value::String(default.to_string());
         }
     }
@@ -1961,6 +1963,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(identity(&ordered_set), identity(&ordinary));
+    }
+
+    /// A column default written as a YAML scalar is the text that pull
+    /// writes: a boolean, an integer and a decimal. A text default and
+    /// an unquoted `null` (no default) are left as they are.
+    #[test]
+    fn normalizes_scalar_column_defaults_to_their_text() {
+        let mut table: crate::models::Table = serde_norway::from_str(
+            "name: t\nschema: s\nowner: o\ncolumns:\n\
+             - {name: a, data_type: boolean, default: true}\n\
+             - {name: b, data_type: boolean, default: false}\n\
+             - {name: c, data_type: integer, default: 1}\n\
+             - {name: d, data_type: numeric, default: 1.5}\n\
+             - {name: e, data_type: text, default: 'x'}\n\
+             - {name: f, data_type: text, default: null}\n",
+        )
+        .unwrap();
+        normalize_table(&mut table);
+        let defaults: Vec<_> = table
+            .columns
+            .iter()
+            .flatten()
+            .map(|c| c.default.clone())
+            .collect();
+        assert_eq!(
+            defaults,
+            [
+                Some(json!("true")),
+                Some(json!("false")),
+                Some(json!("1")),
+                Some(json!("1.5")),
+                Some(json!("x")),
+                None,
+            ]
+        );
     }
 
     /// M6: a second object with the same (desc, schema, name) is
