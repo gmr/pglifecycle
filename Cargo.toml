@@ -16,7 +16,7 @@ indicatif = "0.18.4"
 indicatif-log-bridge = "0.2.3"
 jsonschema = { version = "0.64.1", default-features = false }
 libpgdump = "3.0.0"
-libpgfmt = "1.5.5"
+libpgfmt = "1.5.7"
 log = "0.4"
 rpassword = "7"
 serde = { version = "1.0.228", features = ["derive"] }
