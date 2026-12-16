@@ -494,6 +494,11 @@
 //!      and the Python wrote it as is, which PostgreSQL refuses or
 //!      reads as a different tablespace. A plain name renders as
 //!      before; the test-project tablespace `temp` is plain.
+//! 148. The comment of a user or a group is `COMMENT ON ROLE`, as it
+//!      is for a role. PostgreSQL has no `COMMENT ON USER` or
+//!      `COMMENT ON GROUP`, which the Python wrote, so a project with
+//!      a commented user or group did not restore. No test-project
+//!      user or group has a comment.
 
 pub(crate) mod acls;
 mod calls;
@@ -841,7 +846,8 @@ impl Builder {
     /// Add a COMMENT ON entry tied to its parent (ports _add_comment).
     /// `target`, when given, is used verbatim as the object reference
     /// (already fully quoted/qualified); otherwise it is built from
-    /// `namespace` and `tag`.
+    /// `namespace` and `tag`. `COMMENT ON` has no `USER` or `GROUP`
+    /// form, thus a user or a group is named as a `ROLE`.
     #[allow(clippy::too_many_arguments)]
     fn add_comment(
         &mut self,
@@ -855,10 +861,14 @@ impl Builder {
     ) -> Result<(), String> {
         let name =
             target.unwrap_or_else(|| object_reference(desc, namespace, tag));
+        let kind = match desc {
+            "USER" | "GROUP" => "ROLE",
+            _ => desc,
+        };
         let defn = vec![
             String::from("COMMENT"),
             String::from("ON"),
-            desc.to_string(),
+            kind.to_string(),
             name,
             String::from("IS"),
             format!("{};\n", dollar_quote(comment)),
