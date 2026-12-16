@@ -105,6 +105,38 @@ fn function_named_with_an_argument_list_matches() {
 }
 
 #[test]
+fn changed_body_of_a_function_named_with_an_argument_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let baseline = dir.path().join("fixtures.dump");
+    fixture_archive(&baseline);
+    let mutated = dir.path().join("mutated.dump");
+    mutated_archive(&mutated);
+    let project = dir.path().join("project");
+    pull_project(&baseline, &project);
+    let file = project.join("functions/test/set_last_modified.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        text.replace(
+            "name: set_last_modified\n",
+            "name: set_last_modified()\n",
+        ),
+    )
+    .unwrap();
+
+    let script = deploy_script(&project, &mutated, &[]);
+
+    assert!(
+        script.contains("CREATE OR REPLACE FUNCTION test.set_last_modified"),
+        "missing function OR REPLACE in:\n{script}"
+    );
+    assert!(
+        !script.contains("DROP FUNCTION"),
+        "the change must not need a drop:\n{script}"
+    );
+}
+
+#[test]
 fn missing_objects_are_created() {
     let dir = tempfile::tempdir().unwrap();
     let baseline = dir.path().join("fixtures.dump");

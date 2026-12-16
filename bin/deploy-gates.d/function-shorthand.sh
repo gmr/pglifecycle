@@ -49,6 +49,23 @@ definition: ' SELECT 1 '
 YAML
 expect_empty_plan "routines named with their argument types"
 
+# a changed body is made again in place, as it is for the pulled form
+sed -i.bak 's/SELECT 1 /SELECT 2 /' \
+    "${routines}/procedures/test/gate_short_proc.yaml"
+rm "${routines}/procedures/test/gate_short_proc.yaml.bak"
+./target/debug/pglifecycle deploy -o "${WORKDIR}/short.sql" \
+    -d "${TARGET_DB}" "${routines}"
+if ! grep -q '^-- destructive statements: none' "${WORKDIR}/short.sql" \
+        || ! grep -q '^CREATE OR REPLACE PROCEDURE' "${WORKDIR}/short.sql"
+then
+    echo "Convergence gate FAILED: a changed procedure body, named" \
+        "with its argument types, was not made again in place" >&2
+    cat "${WORKDIR}/short.sql" >&2
+    exit 1
+fi
+./target/debug/pglifecycle deploy --apply -d "${TARGET_DB}" "${routines}"
+expect_empty_plan "a changed body of a routine named with its types"
+
 rm "${routines}/functions/test/gate_short_two.yaml" \
     "${routines}/functions/test/gate_short_none.yaml" \
     "${routines}/procedures/test/gate_short_proc.yaml"

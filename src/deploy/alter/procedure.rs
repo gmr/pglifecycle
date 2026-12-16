@@ -125,6 +125,31 @@ mod tests {
     }
 
     #[test]
+    fn body_change_with_an_argument_list_name_uses_or_replace() {
+        // `p(int4, varchar)` with no parameters is the procedure that
+        // pull writes as `p` with two parameters
+        let procedure_named = |name: &str, parameters: bool, body: &str| {
+            let mut value = json!({
+                "name": name, "schema": "test", "owner": "postgres",
+                "language": "sql", "definition": body,
+            });
+            if parameters {
+                value["parameters"] = json!([
+                    {"mode": "IN", "data_type": "integer"},
+                    {"mode": "IN", "data_type": "character varying"},
+                ]);
+            }
+            parse(value)
+        };
+        let repo = procedure_named("p(int4, varchar)", false, "SELECT 2;");
+        let db = procedure_named("p", true, "SELECT 1;");
+        assert!(matches!(
+            procedure(&repo, &db),
+            Resolution::OrReplace { .. }
+        ));
+    }
+
+    #[test]
     fn comment_change_names_the_input_types() {
         let repo = archive(parameters(), "BEGIN END;", None);
         let db = archive(parameters(), "BEGIN END;", Some("old"));

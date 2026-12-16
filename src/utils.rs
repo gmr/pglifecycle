@@ -756,6 +756,31 @@ mod tests {
     }
 
     #[test]
+    fn only_sql_whitespace_is_trimmed_before_the_argument_list() {
+        // PostgreSQL's scanner: space, tab, newline, carriage return,
+        // form feed and vertical tab. A no-break space is part of an
+        // identifier
+        for space in [" ", "\t", "\n", "\r", "\x0c", "\x0b", " \t"] {
+            let name = format!("f{space}(text)");
+            assert_eq!(
+                split_signature(&name),
+                Some(("f", "text)")),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            split_signature("f\u{a0}(text)"),
+            Some(("f\u{a0}", "text)"))
+        );
+        assert_eq!(
+            split_signature("f(text)\u{a0}"),
+            None,
+            "a no-break space after the list is not whitespace"
+        );
+        assert_eq!(split_signature("f(text) \n"), Some(("f", "text)")));
+    }
+
+    #[test]
     fn a_space_before_the_argument_list_is_not_in_the_name() {
         // SQL allows `f (text)`: the routine is `f`, as in every path
         // that reads a routine name (build, deploy, pull)
