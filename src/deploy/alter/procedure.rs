@@ -4,8 +4,8 @@
 //! made and the old one is dropped.
 
 use super::{Resolution, comment_delta};
-use crate::deploy::diff::identity_type;
-use crate::models::Procedure;
+use crate::deploy::diff::{expand_routine_name, identity_type};
+use crate::models::{FunctionParameter, Procedure};
 use crate::project::routine_base_name;
 use crate::utils::{quote_ident, quote_routine_name};
 
@@ -32,9 +32,14 @@ pub(super) fn procedure(repo: &Procedure, db: &Procedure) -> Resolution {
 /// other parameter changes, for example a name for a parameter that
 /// had none. They are rare, so they also use the drop.
 fn replaceable(repo: &Procedure, db: &Procedure) -> bool {
-    let shape = |procedure: &Procedure| {
-        procedure
-            .parameters
+    // a name that gives the argument types has no `parameters`: compare
+    // the parameters that pull writes for it
+    let parameters = |procedure: &Procedure| {
+        expand_routine_name(&procedure.name, &procedure.parameters).1
+    };
+    let (repo_parameters, db_parameters) = (parameters(repo), parameters(db));
+    let shape = |parameters: &Option<Vec<FunctionParameter>>| {
+        parameters
             .iter()
             .flatten()
             .map(|p| {
@@ -42,18 +47,17 @@ fn replaceable(repo: &Procedure, db: &Procedure) -> bool {
             })
             .collect::<Vec<_>>()
     };
-    let defaults = |procedure: &Procedure| {
-        procedure
-            .parameters
+    let defaults = |parameters: &Option<Vec<FunctionParameter>>| {
+        parameters
             .iter()
             .flatten()
             .map(|p| p.default.is_some())
             .collect::<Vec<_>>()
     };
-    shape(repo) == shape(db)
-        && defaults(repo)
+    shape(&repo_parameters) == shape(&db_parameters)
+        && defaults(&repo_parameters)
             .into_iter()
-            .zip(defaults(db))
+            .zip(defaults(&db_parameters))
             .all(|(repo, db)| repo || !db)
 }
 
@@ -121,6 +125,31 @@ mod tests {
         assert!(matches!(
             procedure(&repo, &db),
             Resolution::OrReplace { comment: None, .. }
+        ));
+    }
+
+    #[test]
+    fn body_change_with_an_argument_list_name_uses_or_replace() {
+        // `p(int4, varchar)` with no parameters is the procedure that
+        // pull writes as `p` with two parameters
+        let procedure_named = |name: &str, parameters: bool, body: &str| {
+            let mut value = json!({
+                "name": name, "schema": "test", "owner": "postgres",
+                "language": "sql", "definition": body,
+            });
+            if parameters {
+                value["parameters"] = json!([
+                    {"mode": "IN", "data_type": "integer"},
+                    {"mode": "IN", "data_type": "character varying"},
+                ]);
+            }
+            parse(value)
+        };
+        let repo = procedure_named("p(int4, varchar)", false, "SELECT 2;");
+        let db = procedure_named("p", true, "SELECT 1;");
+        assert!(matches!(
+            procedure(&repo, &db),
+            Resolution::OrReplace { .. }
         ));
     }
 

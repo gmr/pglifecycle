@@ -4452,6 +4452,33 @@ mod tests {
     }
 
     #[test]
+    fn function_with_an_argument_list_name_uses_or_replace() {
+        // `f(int4, varchar)` with no parameters is the function that
+        // pull writes as `f` with two parameters
+        let f = |name: &str, parameters: bool, body: &str| -> Definition {
+            let mut value = serde_json::json!({
+                "name": name, "schema": "test", "owner": "postgres",
+                "returns": "integer", "language": "sql",
+                "definition": body,
+            });
+            if parameters {
+                value["parameters"] = serde_json::json!([
+                    {"mode": "IN", "data_type": "integer"},
+                    {"mode": "IN", "data_type": "character varying"},
+                ]);
+            }
+            Definition::Function(serde_json::from_value(value).unwrap())
+        };
+        assert!(matches!(
+            resolve(
+                &f("f(int4, varchar)", false, "SELECT 2"),
+                &f("f", true, "SELECT 1")
+            ),
+            Resolution::OrReplace { .. }
+        ));
+    }
+
+    #[test]
     fn function_returns_alias_uses_or_replace() {
         let f = |returns: &str| -> Definition {
             Definition::Function(

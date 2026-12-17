@@ -482,10 +482,19 @@ revocations:
 
 - A function or procedure with no `parameters` can give its argument
   types at the end of its `name`: `name: f(integer)` is `f` with one
-  `integer` argument. Thus a name that has `(` needs its argument list
-  when the routine has no arguments: `name: z(x)()` is the routine
-  `"z(x)"` with no arguments, and `name: z(x)` is `z` with an argument
-  of type `x`. `pull` writes `z(x)()`.
+  `integer` argument, and `name: z()` is `z` with no arguments. The
+  types are those of the arguments, as PostgreSQL resolves them, so
+  `deploy` matches `name: f(int4)` to the function that `pull` writes
+  as `name: f` with an `integer` parameter. The list has only types,
+  so a routine needs its `parameters` when an argument has a name
+  (the names are part of its identity), is `VARIADIC` (`va(int[])`
+  does not match a `VARIADIC int[]` argument, and `va(VARIADIC int[])`
+  does not load), or has a default (`g(int, int)` plans a destructive
+  change when the database has a default). Thus a name that has `(`
+  needs its argument list when the routine has no arguments:
+  `name: z(x)()` is the routine `"z(x)"` with no arguments, and
+  `name: z(x)` is `z` with an argument of type `x`. `pull` writes
+  `z(x)()`.
 
 - A function's or procedure's `sql_body` (a `RETURN` expression or a
   `BEGIN ATOMIC` block) is not kept as it is written. PostgreSQL

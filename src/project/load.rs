@@ -1156,7 +1156,7 @@ pub(crate) fn tag_signature(tag: &str) -> Option<(&str, Vec<String>)> {
         .iter()
         .map(|a| identity_type(a))
         .collect();
-    Some((name.trim_end(), arguments))
+    Some((crate::utils::trim_sql_end(name), arguments))
 }
 
 /// The argument types that PostgreSQL resolves a routine by, as
@@ -1207,6 +1207,22 @@ pub(crate) fn routine_base_name<'a>(
         }
         _ => name,
     }
+}
+
+/// The name and the argument types of a routine with no `parameters`
+/// whose name ends in its argument list: `f(integer, text)` is `f` with
+/// two arguments, and `z()` is `z` with none. The types are as
+/// [`identity_type`] writes them, and a mode is not part of one. A
+/// routine with parameters, or a name with no list, gives `None`.
+pub(crate) fn name_arguments<'a>(
+    name: &'a str,
+    parameters: &Option<Vec<FunctionParameter>>,
+) -> Option<(&'a str, Vec<String>)> {
+    if parameters.as_ref().is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    let (base, _) = tag_signature(name)?;
+    Some((base, input_types(name)))
 }
 
 /// The input types of the argument list at the end of a routine name,
