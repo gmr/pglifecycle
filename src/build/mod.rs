@@ -524,9 +524,46 @@ use crate::utils::{
     quote_ident, raw_value, setting_value, user_mapping_subject,
 };
 
+/// The entry types that pg_dump gives a tablespace, and that make
+/// storage
+const TABLESPACE_DESCS: [&str; 4] =
+    ["INDEX", "CONSTRAINT", "TABLE", "MATERIALIZED VIEW"];
+
+/// pg_restore sets `default_tablespace` from the tablespace of an entry,
+/// and an entry with none does not reset it, so an entry that follows
+/// one in a tablespace is made in that tablespace too. pg_dump archives
+/// the empty string for an object in the default tablespace; do the same
+/// for each such entry that follows an entry in a tablespace, in the
+/// order of the archive.
+fn reset_default_tablespace(dump: &mut libpgdump::Dump) {
+    dump.sort_entries();
+    let mut current = false;
+    let mut resets = Vec::new();
+    for entry in dump.entries() {
+        match entry.tablespace.as_deref() {
+            Some(tablespace) => current = !tablespace.is_empty(),
+            None if current
+                && TABLESPACE_DESCS.contains(&entry.desc.as_str()) =>
+            {
+                resets.push(entry.dump_id);
+                current = false;
+            }
+            None => {}
+        }
+    }
+    for dump_id in resets {
+        if let Some(entry) = dump.get_entry_mut(dump_id) {
+            entry.tablespace = Some(String::new());
+        }
+    }
+    // the order is the sorted one; save must not sort again
+    dump.set_sort_on_save(false);
+}
+
 pub fn build(project: &Project, destination: &Path) -> Result<(), String> {
     let mut output = assemble(project)?;
     dml::add_table_data(&mut output.dump, project)?;
+    reset_default_tablespace(&mut output.dump);
     let task = progress::spinner("Saving archive");
     output
         .dump

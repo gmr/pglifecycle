@@ -353,7 +353,11 @@ revocations:
   `DESC`). An operator class that is the default for the
   type of the column, and a tablespace that is the default of the
   database, are a change: `pg_dump` does not write them, and `deploy`
-  does not know these defaults. Leave them out.
+  does not know these defaults. Leave them out. An index in another
+  tablespace has `tablespace: name`: `pg_dump` writes it in the entry
+  of the index, `pull` writes it on the index, `build` restores the
+  index there, and `deploy` plans nothing for an index that is already
+  in that tablespace.
 
 - An index column that is an expression, such as a cast for an HNSW
   index, is written without parentheses around all of it:

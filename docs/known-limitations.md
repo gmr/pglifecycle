@@ -31,6 +31,14 @@ the project without these entries. See
   (`SecLabelSupportsObjectType` in `seclabel.c` refuses
   `OBJECT_ATTRIBUTE`).
 
+- **A project that was pulled before `pull` wrote the tablespace of an
+  index.** Such a project has no `tablespace:` on an index that is in
+  a tablespace other than the default. `deploy` now finds that index
+  different from the database, and plans `DROP INDEX` and `CREATE
+  INDEX` with no `TABLESPACE`, which moves the index to the default
+  tablespace. The header of the plan still says `destructive
+  statements: none`. Run `pull --update` before you deploy.
+
 ## Build
 
 - **Settings and the database comment.** The archive restores the
